@@ -1,16 +1,16 @@
-# T3 Cleaner
+# Agent Sweep
 
-T3 Cleaner 清理已在 T3 Code 中删除的会话留下的本地记录，覆盖 Claude、Codex、Pi 和 Antigravity。扫描会追踪同一会话中使用过的智能体及其子会话，并列出待清理的记录供你确认。
+Agent Sweep 面向 T3 Code 与 Kettu，清理已删除会话在 Claude、Codex、Pi、Antigravity 和 OpenCode 留下的本地记录。扫描会追踪智能体切换、多账号目录和子会话，并提供 T3 Code 与 Kettu 的离线迁移、增量同步和快照回滚。
 
 **T3 Code 的会话数据库优先以只读方式打开（不执行任何写入；仅在 WAL 共享内存索引无法以只读模式读取时回退连接以读取内容）。清理范围限于各智能体的数据目录，删除后无法通过回收站恢复。**
 
-![T3 Cleaner 主界面，展示四种智能体的待清理记录（示例数据）](assets/screenshot.png)
+![Agent Sweep 主界面，展示四种智能体的待清理记录（示例数据）](assets/screenshot.png)
 
 ## 下载与使用
 
-Windows x64 提供安装版（`*-setup.exe`）和免安装版（`*.zip`）。运行安装程序，或解压 ZIP 后双击 `t3-cleaner.exe`。 [下载 Windows x64 版本](https://github.com/li357315807/t3-cleaner/releases)
+Windows x64 提供安装版（`*-setup.exe`）和免安装版（`*.zip`）。运行安装程序，或解压 ZIP 后双击 `agent-sweep.exe`。 [下载 Windows x64 版本](https://github.com/li357315807/t3-cleaner/releases)
 
-1. 打开 T3 Cleaner，等初次扫描完成。
+1. 打开 Agent Sweep，等初次扫描完成。
 2. 在左侧选择智能体，按智能体或记录类型分组查看，展开分组核对明细。取消勾选可排除整个分组。左侧筛选也会限定清理范围。
 3. 确认后，程序会重新扫描，只清理已选且仍符合条件的项目，并报告跳过的数量。复检失败时会停止清理。按 `F5` 可手动重新扫描。
 
@@ -29,11 +29,11 @@ Windows x64 提供安装版（`*-setup.exe`）和免安装版（`*.zip`）。运
 
 ## 命令行
 
-在 `t3-cleaner.exe` 所在目录打开 PowerShell，先查看清单，再按需执行清理。
+在 `agent-sweep.exe` 所在目录打开 PowerShell，先查看清单，再按需执行清理。
 
 ```powershell
-.\t3-cleaner.exe --list
-.\t3-cleaner.exe --clean --yes
+.\agent-sweep.exe --list
+.\agent-sweep.exe --clean --yes
 ```
 
 `--clean` 会重新扫描并永久删除本次扫描匹配的记录，必须同时传入 `--yes`。如需排除父会话已删除、自身仍保留的子会话，请在两条命令中都加上 `--no-orphans`。
@@ -58,7 +58,7 @@ Windows x64 提供安装版（`*-setup.exe`）和免安装版（`*.zip`）。运
 cargo build --release
 ```
 
-Windows 构建产物位于 `target/release/t3-cleaner.exe`，构建脚本会嵌入应用图标。生成安装包时，用 Inno Setup 6 编译 [windows-x64.iss](installer/windows-x64.iss)，输出位于 `dist/`。
+Windows 构建产物位于 `target/release/agent-sweep.exe`，构建脚本会嵌入应用图标。生成安装包时，用 Inno Setup 6 编译 [windows-x64.iss](installer/windows-x64.iss)，输出位于 `dist/`。
 
 推送 `v*` 标签会触发 Windows x64 Release 工作流，发布安装包和免安装 ZIP。手动运行该工作流只上传构建产物。 [Release 工作流](.github/workflows/release.yml)
 

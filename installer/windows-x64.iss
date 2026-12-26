@@ -1,8 +1,8 @@
-#define AppName "T3 Cleaner"
-#define AppExe "t3-cleaner.exe"
+#define AppName "Agent Sweep"
+#define AppExe "agent-sweep.exe"
 
 [Setup]
-AppId={{7807F51E-F363-4EB7-8DE1-5653E16E0338}
+AppId={{9F4C6E2A-51B8-4D73-A6E9-2C81B5074F3D}
 AppName={#AppName}
 AppVersion={#AppVersion}
 DefaultDirName={localappdata}\Programs\{#AppName}
@@ -12,8 +12,8 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir=..\dist
-OutputBaseFilename=t3-cleaner-{#AppVersion}-windows-x64-setup
-SetupIconFile=..\assets\t3-cleaner.ico
+OutputBaseFilename=agent-sweep-{#AppVersion}-windows-x64-setup
+SetupIconFile=..\assets\agent-sweep.ico
 UninstallDisplayIcon={app}\{#AppExe}
 WizardStyle=modern
 

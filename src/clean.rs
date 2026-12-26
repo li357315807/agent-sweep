@@ -45,7 +45,6 @@ fn without_lines(data: &[u8], key: &str, ids: &HashSet<String>) -> Vec<u8> {
         match stream.next() {
             Some(Ok(value)) => {
                 let mut end = stream.byte_offset();
-                // 记录之间的空白跟着被删的记录一起去掉，否则每删一条就留下一个空行。
                 if rest[end..].starts_with(b"\r\n") {
                     end += 2;
                 } else if end < rest.len() && rest[end] == b'\n' {
@@ -60,7 +59,6 @@ fn without_lines(data: &[u8], key: &str, ids: &HashSet<String>) -> Vec<u8> {
                 }
                 rest = &rest[end..];
             }
-            // 剩下的内容解析不了，整段保留。
             _ => {
                 kept.extend_from_slice(rest);
                 break;
@@ -107,7 +105,6 @@ fn replace_contents(path: &Path, original: &[u8], updated: &[u8]) -> io::Result<
         .as_file()
         .set_permissions(fs::metadata(path)?.permissions())?;
     pending.as_file().sync_all()?;
-    // 写入期间有新记录追加时，保留原文件，留待再次扫描。
     if fs::read(path)? != original {
         return Err(io::Error::other("文件在清理期间已被更新，请重新扫描"));
     }
@@ -117,13 +114,11 @@ fn replace_contents(path: &Path, original: &[u8], updated: &[u8]) -> io::Result<
 
 fn open_rw(path: &Path) -> Result<Connection, String> {
     let con = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(tell)?;
-    // 智能体正在运行时数据库可能被锁住，等一会儿再放弃。
     con.busy_timeout(std::time::Duration::from_secs(5)).map_err(tell)?;
     Ok(con)
 }
 
 fn reclaim_sqlite_space(con: &Connection) {
-    // 对原本 auto_vacuum = NONE 的现有库，单独设置 incremental 不会生效，需要 VACUUM 才能归还页。
     let mode: i64 = con
         .query_row("pragma auto_vacuum", [], |row| row.get(0))
         .unwrap_or(0);
@@ -213,7 +208,6 @@ fn delete_sqlite_group(items: &[&scan::Item], outcome: &mut Outcome) {
             outcome.skipped += 1;
         }
     }
-    // 删行本身不缩小文件；提交成功后再按当前 auto_vacuum 模式归还空间。
     if total_removed > 0 {
         reclaim_sqlite_space(&con);
     }
@@ -244,6 +238,11 @@ fn delete_item(item: &scan::Item) -> Result<bool, String> {
                         remove_empty_parents(&item.path, &stop);
                         break;
                     }
+                }
+            } else if item.agent == scan::Agent::Pi && item.kind == "会话文件" {
+                let stop = item.root.join("sessions");
+                if item.path.starts_with(&stop) {
+                    remove_empty_parents(&item.path, &stop);
                 }
             }
             Ok(true)
@@ -323,8 +322,6 @@ pub fn run_rechecked(
         }) {
             return false;
         }
-        // 扫描生成的删行条件可能包含当前文件里尚未匹配的会话 ID。
-        // 执行时只使用用户确认时在这项记录中实际匹配的 ID。
         use scan::Action::*;
         match &mut item.action {
             JsonlLines { ids, .. } | SqliteRows { ids, .. } | Jetbox { ids } => {
@@ -387,14 +384,7 @@ mod tests {
     fn recheck_preserves_changed_shared_file_and_ignores_new_items() {
         let dir = tempfile::tempdir_in("target").unwrap();
         let root = dir.path().to_path_buf();
-        let roots = scan::Roots {
-            t3_db: root.join("statev2.sqlite"),
-            claude: root.join("claude"),
-            codex: root.join("codex"),
-            pi: root.join("pi"),
-            antigravity: root.join("antigravity"),
-            antigravity_user: root.join("gemini"),
-        };
+        let roots = scan::Roots::for_test(&root);
         let db = Connection::open(&roots.t3_db).unwrap();
         db.execute_batch(
             r#"create table orchestration_v2_projection_threads (thread_id, deleted_at, payload_json);
@@ -431,14 +421,8 @@ mod tests {
     fn recheck_failure_stops_deletion() {
         let dir = tempfile::tempdir_in("target").unwrap();
         let root = dir.path().to_path_buf();
-        let roots = scan::Roots {
-            t3_db: root.join("missing.sqlite"),
-            claude: root.clone(),
-            codex: root.clone(),
-            pi: root.clone(),
-            antigravity: root.clone(),
-            antigravity_user: root.clone(),
-        };
+        let mut roots = scan::Roots::for_test(&root);
+        roots.t3_db = root.join("missing.sqlite");
         let path = root.join("session.jsonl");
         fs::write(&path, "{}").unwrap();
         let outcome = run_rechecked(&roots, true, vec![scan::Item {
@@ -461,15 +445,12 @@ mod tests {
         let ids: HashSet<String> = ["a".to_owned()].into_iter().collect();
         let data = b"{\"id\":\"a\"}\n{\"id\":\"b\"}\n{\"id\":\"a\"}\n";
         assert_eq!(without_lines(data, "id", &ids), b"{\"id\":\"b\"}\n");
-        // 没有换行结尾的最后一行、无法解析的内容都原样保留。
         assert_eq!(
             without_lines(b"bad\n{\"id\":\"b\"}", "id", &ids),
             b"bad\n{\"id\":\"b\"}"
         );
-        // 一条记录被格式化成多行时，也要整条删除，不能只删掉第一行。
         let pretty = b"{\n  \"id\": \"a\",\n  \"note\": \"x\"\n}\n{\"id\":\"b\"}\n";
         assert_eq!(without_lines(pretty, "id", &ids), b"{\"id\":\"b\"}\n");
-        // CRLF 行尾删除后不残留多余空行。
         let crlf = b"{\"id\":\"a\"}\r\n{\"id\":\"b\"}\r\n";
         assert_eq!(without_lines(crlf, "id", &ids), b"{\"id\":\"b\"}\r\n");
     }
@@ -541,6 +522,67 @@ mod tests {
             .unwrap();
         assert_eq!(threads, vec!["keep"]);
         assert_eq!(logs, vec!["keep"]);
+    }
+
+    #[test]
+    fn cleans_opencode_v2_tables_with_fts_triggers() {
+        fs::create_dir_all("target").unwrap();
+        let dir = tempfile::tempdir_in("target").unwrap();
+        let roots = scan::Roots::for_test(dir.path());
+        fs::create_dir_all(&roots.opencode).unwrap();
+        let oc_db = Connection::open(roots.opencode.join("opencode.db")).unwrap();
+        oc_db
+            .execute_batch(
+                "create table session_v2 (id text primary key, parent_id text, title text);
+                 create table session_message (id text primary key, session_id text);
+                 create table session_part (id text primary key, session_id text, body text);
+                 create virtual table session_search using fts5(session_id, body);
+                 create trigger session_part_ad after delete on session_part begin
+                     delete from session_search where session_id = old.session_id;
+                 end;
+                 insert into session_v2 values ('s-del', null, 'Del'), ('s-sub', 's-del', 'Sub'), ('s-keep', null, 'Keep');
+                 insert into session_message values ('m1', 's-del'), ('m2', 's-sub'), ('m3', 's-keep');
+                 insert into session_part values ('p1', 's-del', 'hello'), ('p2', 's-sub', 'world'), ('p3', 's-keep', 'stay');
+                 insert into session_search values ('s-del', 'hello'), ('s-sub', 'world'), ('s-keep', 'stay');",
+            )
+            .unwrap();
+        drop(oc_db);
+
+        let t3_db = Connection::open(&roots.t3_db).unwrap();
+        t3_db
+            .execute_batch(
+                r#"create table orchestration_v2_projection_threads (thread_id, deleted_at, payload_json);
+                   create table orchestration_v2_projection_provider_threads (thread_id, provider, driver, status, payload_json);
+                   insert into orchestration_v2_projection_threads values ('t1', 'deleted', '{}'), ('t2', null, '{}');
+                   insert into orchestration_v2_projection_provider_threads values
+                       ('t1', 'opencode', 'opencode', 'idle', '{"nativeThreadRef":{"nativeId":"s-del"}}'),
+                       ('t2', 'opencode', 'opencode', 'idle', '{"nativeThreadRef":{"nativeId":"s-keep"}}');"#,
+            )
+            .unwrap();
+        drop(t3_db);
+
+        let plan = scan::build(&roots, true).unwrap();
+        let outcome = run_rechecked(&roots, true, plan.items);
+        assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
+        assert_eq!(outcome.done, 3); // session_part, session_message, session_v2
+
+        let check = Connection::open(roots.opencode.join("opencode.db")).unwrap();
+        let kept: Vec<String> = check
+            .prepare("select id from session_v2")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(kept, vec!["s-keep"]);
+        let fts_kept: Vec<String> = check
+            .prepare("select session_id from session_search")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(fts_kept, vec!["s-keep"]);
     }
 
     #[test]

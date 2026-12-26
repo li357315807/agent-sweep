@@ -133,6 +133,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "agent-sweep"
+version = "0.2.0"
+dependencies = [
+ "chrono",
+ "cpui",
+ "embed-resource",
+ "png",
+ "rusqlite",
+ "serde_json",
+ "tempfile",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "ahash"
 version = "0.8.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2196,20 +2210,6 @@ dependencies = [
  "libc",
  "wasm-bindgen",
  "web-sys",
-]
-
-[[package]]
-name = "t3-cleaner"
-version = "0.1.6"
-dependencies = [
- "chrono",
- "cpui",
- "embed-resource",
- "png",
- "rusqlite",
- "serde_json",
- "tempfile",
- "windows-sys 0.59.0",
 ]
 
 [[package]]

@@ -1,9 +1,9 @@
 [package]
-name = "t3-cleaner"
-version = "0.1.6"
+name = "agent-sweep"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
-description = "T3 Code 会话清理：删除已在 T3 中删除的会话在各智能体侧残留的记录"
+description = "AI 编程工作台本地会话治理工具：支持 T3 Code 与 Kettu 的智能体残留级联清理及跨工作台会话迁移同步"
 license = "MIT"
 
 [dependencies]

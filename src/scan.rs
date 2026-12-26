@@ -9,7 +9,43 @@ use std::time::Duration;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 
-use crate::{pb, t3};
+use crate::{kettu, pb, t3};
+
+/// 支持的工作台宿主。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+pub enum Workbench {
+    T3,
+    Kettu,
+}
+
+impl Workbench {
+    pub fn name(self) -> &'static str {
+        match self {
+            Workbench::T3 => "T3 Code",
+            Workbench::Kettu => "Kettu",
+        }
+    }
+}
+
+/// 扫描目标工作台范围（注意：无论选哪个范围，存活保护始终跨本机所有已安装工作台共同生效）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[allow(dead_code)] // T3 / Kettu 单工作台筛选暂未在界面暴露。
+pub enum WorkbenchScope {
+    #[default]
+    All,
+    T3,
+    Kettu,
+}
+
+impl WorkbenchScope {
+    pub fn includes(self, wb: Workbench) -> bool {
+        match self {
+            WorkbenchScope::All => true,
+            WorkbenchScope::T3 => wb == Workbench::T3,
+            WorkbenchScope::Kettu => wb == Workbench::Kettu,
+        }
+    }
+}
 
 /// 支持的智能体。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
@@ -18,15 +54,71 @@ pub enum Agent {
     Codex,
     Pi,
     Antigravity,
+    OpenCode,
 }
 
 impl Agent {
+    pub const ALL: [Agent; 5] = [
+        Agent::Claude,
+        Agent::Codex,
+        Agent::Pi,
+        Agent::Antigravity,
+        Agent::OpenCode,
+    ];
+
     pub fn name(self) -> &'static str {
         match self {
             Agent::Claude => "Claude",
             Agent::Codex => "Codex",
             Agent::Pi => "Pi",
             Agent::Antigravity => "Antigravity",
+            Agent::OpenCode => "OpenCode",
+        }
+    }
+
+    /// 从 T3 的 `driver` 名称映射到智能体。
+    pub fn from_t3_driver(driver: &str) -> Option<Agent> {
+        match driver {
+            "claudeAgent" => Some(Agent::Claude),
+            "codex" => Some(Agent::Codex),
+            "pi" => Some(Agent::Pi),
+            "antigravity" => Some(Agent::Antigravity),
+            "opencode" => Some(Agent::OpenCode),
+            _ => None,
+        }
+    }
+
+    /// 从 Kettu 的 `agentId`（可带 `~<slug>` 多账号后缀）映射到智能体。
+    pub fn from_kettu_agent(agent_id: &str) -> Option<Agent> {
+        match kettu::harness_of(agent_id) {
+            "claude-code" => Some(Agent::Claude),
+            "codex" => Some(Agent::Codex),
+            "pi" => Some(Agent::Pi),
+            "antigravity" => Some(Agent::Antigravity),
+            "opencode" => Some(Agent::OpenCode),
+            _ => None,
+        }
+    }
+
+    /// 对应的 T3 `driver` 名称。
+    pub fn t3_driver(self) -> &'static str {
+        match self {
+            Agent::Claude => "claudeAgent",
+            Agent::Codex => "codex",
+            Agent::Pi => "pi",
+            Agent::Antigravity => "antigravity",
+            Agent::OpenCode => "opencode",
+        }
+    }
+
+    /// 对应的 Kettu 默认 `harnessId` / `agentId`。
+    pub fn kettu_harness(self) -> &'static str {
+        match self {
+            Agent::Claude => "claude-code",
+            Agent::Codex => "codex",
+            Agent::Pi => "pi",
+            Agent::Antigravity => "antigravity",
+            Agent::OpenCode => "opencode",
         }
     }
 }
@@ -81,6 +173,8 @@ impl Item {
 #[derive(Clone, Debug)]
 pub struct Roots {
     pub t3_db: PathBuf,
+    pub kettu_dir: PathBuf,
+    pub kettu_daemon_dir: Option<PathBuf>,
     pub claude: PathBuf,
     pub codex: PathBuf,
     pub pi: PathBuf,
@@ -88,29 +182,130 @@ pub struct Roots {
     pub antigravity: PathBuf,
     /// 未托管时 Antigravity CLI 自己的数据目录，即 `~/.gemini`。
     pub antigravity_user: PathBuf,
+    /// OpenCode 数据目录（默认 `~/.local/share/opencode`）。
+    pub opencode: PathBuf,
+    /// 迁移与同步写入前的自动快照备份目录。
+    pub backup_dir: PathBuf,
+    /// 扫描目标工作台范围。
+    pub scope: WorkbenchScope,
+    /// 是否由命令行显式指定了路径。
+    pub t3_explicit: bool,
+    pub kettu_explicit: bool,
 }
 
 impl Roots {
     /// 这台机器上默认的位置。
     pub fn standard() -> Result<Roots, String> {
         let home = std::env::home_dir().ok_or("找不到用户目录")?;
+        let opencode = default_opencode_dir(&home);
+        let backup_dir = default_backup_dir(&home);
         Ok(Roots {
             t3_db: home.join(".t3").join("userdata").join("statev2.sqlite"),
+            kettu_dir: kettu::default_desktop_dir(&home),
+            kettu_daemon_dir: kettu::default_daemon_dir(&home),
             claude: home.join(".claude"),
             codex: home.join(".codex"),
             pi: home.join(".pi").join("agent"),
             antigravity: home.join(".t3").join("userdata").join("providers").join("antigravity"),
             antigravity_user: home.join(".gemini"),
+            opencode,
+            backup_dir,
+            scope: WorkbenchScope::All,
+            t3_explicit: false,
+            kettu_explicit: false,
         })
     }
+
+    /// 供测试使用的隔离目录配置。
+    #[cfg(test)]
+    pub fn for_test(base: &Path) -> Roots {
+        Roots {
+            t3_db: base.join("statev2.sqlite"),
+            kettu_dir: base.join("kettu"),
+            kettu_daemon_dir: None,
+            claude: base.join("claude"),
+            codex: base.join("codex"),
+            pi: base.join("pi"),
+            antigravity: base.join("antigravity"),
+            antigravity_user: base.join("gemini"),
+            opencode: base.join("opencode"),
+            backup_dir: base.join("backups"),
+            scope: WorkbenchScope::All,
+            t3_explicit: false,
+            kettu_explicit: false,
+        }
+    }
+
+    /// 所有候选的 Kettu 数据目录（去重后）。
+    pub fn kettu_dirs(&self) -> Vec<PathBuf> {
+        let mut list = vec![self.kettu_dir.clone()];
+        if let Some(daemon) = &self.kettu_daemon_dir
+            && !self.kettu_explicit
+        {
+            list.push(daemon.clone());
+        }
+        dedup_paths(list)
+    }
+}
+
+pub fn default_backup_dir(home: &Path) -> PathBuf {
+    if cfg!(windows)
+        && let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())
+    {
+        return PathBuf::from(local).join("agent-sweep").join("backups");
+    }
+    if cfg!(target_os = "macos") {
+        return home
+            .join("Library")
+            .join("Application Support")
+            .join("agent-sweep")
+            .join("backups");
+    }
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        return xdg.join("agent-sweep").join("backups");
+    }
+    home.join(".local").join("share").join("agent-sweep").join("backups")
+}
+
+pub fn default_opencode_dir(home: &Path) -> PathBuf {
+    if let Some(db_env) = std::env::var_os("OPENCODE_DB").filter(|v| !v.is_empty()) {
+        let db_path = PathBuf::from(db_env);
+        if db_path.is_absolute()
+            && let Some(parent) = db_path.parent()
+        {
+            return parent.to_path_buf();
+        }
+    }
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        return xdg.join("opencode");
+    }
+    home.join(".local").join("share").join("opencode")
 }
 
 /// 一次扫描的结果。
 #[derive(Debug)]
 pub struct Plan {
-    /// T3 中已删除的会话数。
+    /// 本次纳入扫描范围并实际存在的工作台。
+    #[allow(dead_code)]
+    pub workbenches: Vec<Workbench>,
+    /// 本机已检测到的全部工作台（用于界面提示与跨工作台保护展示）。
+    #[allow(dead_code)]
+    pub detected_workbenches: Vec<Workbench>,
+    /// 已删除会话总数（按当前 `scope` 汇总）。
     pub deleted: usize,
-    /// 其父会话已删除、自身在 T3 中仍未删除的子会话数。
+    /// T3 中已删除的会话数。
+    #[allow(dead_code)]
+    pub t3_deleted: usize,
+    /// Kettu 中已删除的会话数（含历史删除的会话与孤立任务）。
+    #[allow(dead_code)]
+    pub kettu_deleted: usize,
+    /// 其父会话已删除、自身在工作台中仍未删除的子会话数。
     pub orphans: usize,
     /// 是否把孤儿子会话计入。
     pub with_orphans: bool,
@@ -119,20 +314,38 @@ pub struct Plan {
     /// 跳过某些记录的原因。
     pub notes: Vec<String>,
     pub items: Vec<Item>,
-    /// T3 会话 ID -> T3 里的标题。
+    /// 工作台会话键 -> 工作台里的标题。
     pub titles: BTreeMap<String, Option<String>>,
-    /// 原生会话在各智能体里的标题，预览时优先显示这些，而不是 T3 里已删除会话的标题。
+    /// 原生会话在各智能体里的标题，预览时优先显示这些。
     pub native_titles: BTreeMap<Agent, BTreeMap<String, String>>,
     pub native_threads: BTreeMap<Agent, IdMap>,
 }
 
-/// 原生会话 ID -> 使用它的 T3 会话。
-type IdMap = BTreeMap<String, HashSet<String>>;
+/// 原生会话 ID -> 使用它的工作台会话键。
+pub type IdMap = BTreeMap<String, HashSet<String>>;
 
 #[derive(Default)]
 struct Matches {
     lines: usize,
     ids: HashSet<String>,
+}
+
+pub(crate) fn dedup_paths(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut seen_raw = HashSet::new();
+    let mut seen_canon = HashSet::new();
+    let mut out = Vec::new();
+    for path in paths {
+        if path.as_os_str().is_empty() || !seen_raw.insert(path.clone()) {
+            continue;
+        }
+        if let Ok(canon) = path.canonicalize()
+            && !seen_canon.insert(canon)
+        {
+            continue;
+        }
+        out.push(path);
+    }
+    out
 }
 
 fn file_name(path: &Path) -> String {
@@ -157,7 +370,7 @@ fn shorten(line: &str, max: usize) -> String {
 }
 
 /// 取第一行非空文字作为标题。
-fn clip(text: &str, max: usize) -> Option<String> {
+pub(crate) fn clip(text: &str, max: usize) -> Option<String> {
     text.lines().map(str::trim).find(|line| !line.is_empty()).map(|line| shorten(line, max))
 }
 
@@ -200,7 +413,7 @@ fn text_field(value: &Value, key: &str, max: usize) -> Option<String> {
     value.get(key).and_then(Value::as_str).and_then(|text| clip(text, max))
 }
 
-fn entries(dir: &Path) -> Vec<PathBuf> {
+pub(crate) fn entries(dir: &Path) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = match fs::read_dir(dir) {
         Ok(list) => list.flatten().map(|e| e.path()).collect(),
         Err(_) => Vec::new(),
@@ -282,19 +495,12 @@ fn sqlite_file_uri(path: &Path, query: &str) -> String {
 }
 
 /// 只读打开智能体的数据库，并且不在它旁边创建任何文件。
-///
-/// 普通的只读连接也可能在数据库旁创建 `-wal` / `-shm` 文件。这里告诉 sqlite 文件不会被改动，
-/// 于是它只读取数据库文件本身。代价是还在预写日志里、尚未合并进数据库文件的内容不会被看到，
-/// 因此智能体运行期间扫描出的记录可能偏少，而不会偏多。
 pub(crate) fn open_immutable(path: &Path) -> rusqlite::Result<Connection> {
     let uri = sqlite_file_uri(path, "immutable=1");
     Connection::open_with_flags(uri, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI)
 }
 
 /// 打开数据库并读出它的表。优先用只读连接。
-///
-/// 只读连接有时读不了处于 WAL 模式的数据库（例如共享内存索引需要重建时，而只读连接无权重建），
-/// 这时改用普通连接重试。无论哪种方式，这里都只读取，不写入任何内容。
 pub(crate) fn open_readable(path: &Path) -> rusqlite::Result<Connection> {
     let try_open = |flags| -> rusqlite::Result<Connection> {
         let con = Connection::open_with_flags(path, flags)?;
@@ -312,13 +518,13 @@ pub(crate) fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-fn table_names(con: &Connection) -> rusqlite::Result<Vec<String>> {
+pub(crate) fn table_names(con: &Connection) -> rusqlite::Result<Vec<String>> {
     let mut stmt = con.prepare("select name from sqlite_master where type='table'")?;
     let names = stmt.query_map([], |row| row.get::<_, String>(0))?;
     names.collect()
 }
 
-fn column_names(con: &Connection, table: &str) -> rusqlite::Result<Vec<String>> {
+pub(crate) fn column_names(con: &Connection, table: &str) -> rusqlite::Result<Vec<String>> {
     let mut stmt = con.prepare(&format!("pragma table_info({})", quote_ident(table)))?;
     let names = stmt.query_map([], |row| row.get::<_, String>(1))?;
     names.collect()
@@ -390,111 +596,568 @@ fn jsonl_matches(path: &Path, key: &str, ids: &IdMap) -> Matches {
     matches
 }
 
-fn agent_of(driver: &str) -> Option<Agent> {
-    match driver {
-        "claudeAgent" => Some(Agent::Claude),
-        "codex" => Some(Agent::Codex),
-        "pi" => Some(Agent::Pi),
-        "antigravity" => Some(Agent::Antigravity),
-        _ => None,
+/// 沿 `parent -> children` 将受保护会话向下传递给其所有后代，防止误删存活会话派生的子智能体。
+fn propagate_protected(children: &HashMap<String, Vec<String>>, protected: &mut HashSet<String>) {
+    let mut frontier: Vec<String> = protected.iter().cloned().collect();
+    while let Some(parent) = frontier.pop() {
+        for child in children.get(&parent).into_iter().flatten() {
+            if protected.insert(child.clone()) {
+                frontier.push(child.clone());
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Candidate {
+    owner_thread: String,
+    agent_or_driver: String,
+    agent: Option<Agent>,
+    native_id: String,
+}
+
+/// Pi 会话在 T3 中记为完整 `.jsonl` 文件路径，而在 Kettu 中记为裸会话 UUID。
+/// `PiIndex` 统一建立 `UUID <-> 文件路径` 双向索引，保证跨工作台保护、扫描与迁移都能精确对齐。
+#[derive(Default)]
+pub(crate) struct PiIndex {
+    pub uuid_to_files: HashMap<String, Vec<(PathBuf, PathBuf)>>, // uuid -> [(file_path, root)]
+    pub path_to_uuid: HashMap<String, String>,                   // normalized_path -> uuid
+}
+
+pub(crate) fn normalize_path_key(path: &Path) -> String {
+    let raw = path
+        .canonicalize()
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .into_owned();
+    if cfg!(windows) {
+        raw.replace('/', "\\").to_ascii_lowercase()
+    } else {
+        raw
+    }
+}
+
+impl PiIndex {
+    pub fn scan(pi_roots: &[PathBuf]) -> PiIndex {
+        let mut idx = PiIndex::default();
+        for root in pi_roots {
+            let mut register_file = |file: &Path| {
+                if !has_extension(file, "jsonl") || !file.is_file() {
+                    return;
+                }
+                let uuid = pi_file_uuid(file);
+                if let Some(id) = uuid {
+                    let key = normalize_path_key(file);
+                    idx.path_to_uuid.insert(key, id.clone());
+                    let list = idx.uuid_to_files.entry(id).or_default();
+                    if !list.iter().any(|(existing, _)| existing == file) {
+                        list.push((file.to_path_buf(), root.clone()));
+                    }
+                }
+            };
+            walk(&root.join("sessions"), 4, &mut |path| register_file(path));
+            // 兼容自定义 sessionDir 直接放 `.jsonl` 的场景。
+            for entry in entries(root) {
+                if entry.is_file() {
+                    register_file(&entry);
+                }
+            }
+            // 兼容 `~/.pi/pi-acp/session-map.json`。
+            if let Some(parent) = root.parent() {
+                let map_file = parent.join("pi-acp").join("session-map.json");
+                if map_file.is_file()
+                    && let Ok(raw) = fs::read_to_string(&map_file)
+                    && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw)
+                {
+                    for (uuid, val) in map {
+                        if let Some(p) = val.as_str().map(PathBuf::from)
+                            && p.is_file()
+                            && p.starts_with(root)
+                        {
+                            let key = normalize_path_key(&p);
+                            idx.path_to_uuid.entry(key).or_insert_with(|| uuid.clone());
+                            let list = idx.uuid_to_files.entry(uuid).or_default();
+                            if !list.iter().any(|(existing, _)| existing == &p) {
+                                list.push((p, root.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        idx
+    }
+
+    /// 把任意 Pi 会话标识（完整路径或裸 UUID）展开成所有等价键（原值 + 规范路径键 + UUID + 关联文件路径）。
+    pub fn aliases(&self, raw: &str) -> Vec<String> {
+        let mut out = vec![raw.to_owned()];
+        let as_path = Path::new(raw);
+        let looks_like_path = raw.contains('/') || raw.contains('\\') || raw.ends_with(".jsonl");
+        if looks_like_path {
+            let key = normalize_path_key(as_path);
+            if !out.contains(&key) {
+                out.push(key.clone());
+            }
+            if let Some(uuid) = self.path_to_uuid.get(&key).cloned().or_else(|| pi_uuid_from_path_or_file(as_path)) {
+                if !out.contains(&uuid) {
+                    out.push(uuid.clone());
+                }
+                if let Some(files) = self.uuid_to_files.get(&uuid) {
+                    for (f, _) in files {
+                        let s = f.to_string_lossy().into_owned();
+                        if !out.contains(&s) {
+                            out.push(s);
+                        }
+                        let fk = normalize_path_key(f);
+                        if !out.contains(&fk) {
+                            out.push(fk);
+                        }
+                    }
+                }
+            }
+        } else if let Some(files) = self.uuid_to_files.get(raw) {
+            for (f, _) in files {
+                let s = f.to_string_lossy().into_owned();
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+                let fk = normalize_path_key(f);
+                if !out.contains(&fk) {
+                    out.push(fk);
+                }
+            }
+        }
+        out
+    }
+}
+
+pub(crate) fn pi_file_uuid(path: &Path) -> Option<String> {
+    if let Ok(file) = File::open(path) {
+        let mut reader = BufReader::new(file);
+        let mut head = Vec::new();
+        if reader.read_until(b'\n', &mut head).is_ok()
+            && let Ok(val) = serde_json::from_slice::<Value>(&head)
+            && let Some(id) = val.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())
+        {
+            return Some(id.to_owned());
+        }
+    }
+    pi_uuid_from_filename(path)
+}
+
+pub(crate) fn pi_uuid_from_filename(path: &Path) -> Option<String> {
+    let stem = path.file_stem()?.to_str()?;
+    let candidate = stem.rsplit_once('_').map(|(_, tail)| tail).unwrap_or(stem);
+    (candidate.len() >= 8).then(|| candidate.to_owned())
+}
+
+fn pi_uuid_from_path_or_file(path: &Path) -> Option<String> {
+    if path.is_file() {
+        pi_file_uuid(path)
+    } else {
+        pi_uuid_from_filename(path)
     }
 }
 
 /// 扫描并生成清理清单。
 pub fn build(roots: &Roots, include_orphans: bool) -> Result<Plan, String> {
-    let t3 = t3::load(&roots.t3_db)?;
-    let deleted: HashSet<String> = t3.threads.iter().filter(|t| t.deleted).map(|t| t.id.clone()).collect();
-    let mut selected = deleted.clone();
-    // 沿父子链做不动点扩散，确保没有 root 字段的多层孙会话也能识别为孤儿子会话。
-    let mut orphan_ids: HashSet<String> = HashSet::new();
-    let mut cascade = deleted.clone();
-    loop {
-        let mut added = false;
-        for thread in &t3.threads {
-            if thread.deleted || orphan_ids.contains(&thread.id) {
-                continue;
-            }
-            let under_deleted = |parent: &Option<String>| parent.as_ref().is_some_and(|p| cascade.contains(p));
-            if under_deleted(&thread.parent) || under_deleted(&thread.root) {
-                orphan_ids.insert(thread.id.clone());
-                cascade.insert(thread.id.clone());
-                added = true;
-            }
-        }
-        if !added {
-            break;
-        }
+    let t3_present = roots.t3_db.is_file();
+    if roots.t3_explicit && !t3_present {
+        return Err(format!("找不到 T3 数据库：{}", roots.t3_db.display()));
     }
-    let orphans = orphan_ids.len();
-    if include_orphans {
-        selected.extend(orphan_ids);
+    let kettu_dirs: Vec<PathBuf> = roots
+        .kettu_dirs()
+        .into_iter()
+        .filter(|d| kettu::is_present(d))
+        .collect();
+    let kettu_present = !kettu_dirs.is_empty();
+    if roots.kettu_explicit && !kettu::is_present(&roots.kettu_dir) {
+        return Err(format!("找不到 Kettu 数据目录：{}", roots.kettu_dir.display()));
+    }
+    match roots.scope {
+        WorkbenchScope::T3 if !t3_present => {
+            return Err(format!("找不到 T3 数据库：{}", roots.t3_db.display()));
+        }
+        WorkbenchScope::Kettu if !kettu_present => {
+            return Err(format!("找不到 Kettu 数据目录：{}", roots.kettu_dir.display()));
+        }
+        WorkbenchScope::All if !t3_present && !kettu_present => {
+            return Err(format!(
+                "找不到 T3 数据库（{}）或 Kettu 数据目录（{}）",
+                roots.t3_db.display(),
+                roots.kettu_dir.display()
+            ));
+        }
+        _ => {}
     }
 
-    // 原生会话 ID -> 使用它的 T3 会话。被范围之外的未删除会话共用的不能删。
-    let mut owners: HashMap<&str, Vec<&str>> = HashMap::new();
-    for native in &t3.natives {
-        owners.entry(native.native_id.as_str()).or_default().push(native.thread.as_str());
+    let mut detected_workbenches = Vec::new();
+    if t3_present {
+        detected_workbenches.push(Workbench::T3);
     }
-    let mut ids: BTreeMap<Agent, IdMap> = BTreeMap::new();
+    if kettu_present {
+        detected_workbenches.push(Workbench::Kettu);
+    }
+    let workbenches: Vec<Workbench> = detected_workbenches
+        .iter()
+        .copied()
+        .filter(|wb| roots.scope.includes(*wb))
+        .collect();
+
+    // 无论当前 scope 选了哪个工作台，只要本机存在另一个工作台，就一并只读加载以建立跨工作台存活保护集合。
+    let t3_data = if t3_present { Some(t3::load(&roots.t3_db)?) } else { None };
+    let kettu_data = if kettu_present {
+        Some(kettu::load_dirs(&kettu_dirs)?)
+    } else {
+        None
+    };
+
+    // 合并默认智能体目录与 Kettu `settings.json` 中的多账号隔离目录。
+    let extra_for = |agent: Agent| -> Vec<PathBuf> {
+        kettu_data
+            .as_ref()
+            .and_then(|k| k.extra_roots.get(&agent))
+            .cloned()
+            .unwrap_or_default()
+    };
+    let claude_dirs = dedup_paths(std::iter::once(roots.claude.clone()).chain(extra_for(Agent::Claude)));
+    let codex_dirs = dedup_paths(std::iter::once(roots.codex.clone()).chain(extra_for(Agent::Codex)));
+    let pi_dirs = dedup_paths(std::iter::once(roots.pi.clone()).chain(extra_for(Agent::Pi)));
+    let antigravity_dirs = dedup_paths(
+        [roots.antigravity.clone(), roots.antigravity_user.clone()]
+            .into_iter()
+            .chain(extra_for(Agent::Antigravity)),
+    );
+    let mut opencode_raw = vec![roots.opencode.clone()];
+    if cfg!(windows)
+        && !roots.t3_explicit
+        && !roots.kettu_explicit
+        && let Some(local_appdata) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())
+    {
+        let win_oc = PathBuf::from(local_appdata).join("opencode");
+        if win_oc.is_dir() {
+            opencode_raw.push(win_oc);
+        }
+    }
+    opencode_raw.extend(extra_for(Agent::OpenCode));
+    let opencode_dirs = dedup_paths(opencode_raw);
+
+    let pi_index = PiIndex::scan(&pi_dirs);
+
+    let mut notes = Vec::new();
+    if let Some(k) = &kettu_data {
+        notes.extend(k.notes.iter().cloned());
+    }
+
+    let mut titles: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut alive_t3: HashMap<Agent, HashSet<String>> = HashMap::new();
+    let mut alive_kettu: HashMap<Agent, HashSet<String>> = HashMap::new();
+    let mut active_natives: HashMap<Agent, HashSet<String>> = HashMap::new();
+    let mut candidates: Vec<Candidate> = Vec::new();
+
+    let mut t3_deleted_count = 0usize;
+    let mut t3_orphans_count = 0usize;
+    let mut kettu_deleted_count = 0usize;
+    let mut kettu_orphans_count = 0usize;
+
+    let insert_set = |map: &mut HashMap<Agent, HashSet<String>>, agent: Agent, raw_id: &str| {
+        let entry = map.entry(agent).or_default();
+        if agent == Agent::Pi {
+            for alias in pi_index.aliases(raw_id) {
+                entry.insert(alias);
+            }
+        } else {
+            entry.insert(raw_id.to_owned());
+        }
+    };
+
+    // ---------- 1. 分析 T3 Code ----------
+    if let Some(t3) = &t3_data {
+        let deleted: HashSet<String> = t3.threads.iter().filter(|t| t.deleted).map(|t| t.id.clone()).collect();
+        let mut orphan_ids: HashSet<String> = HashSet::new();
+        let mut cascade = deleted.clone();
+        loop {
+            let mut added = false;
+            for thread in &t3.threads {
+                if thread.deleted || orphan_ids.contains(&thread.id) {
+                    continue;
+                }
+                let under_deleted = |parent: &Option<String>| parent.as_ref().is_some_and(|p| cascade.contains(p));
+                if under_deleted(&thread.parent) || under_deleted(&thread.root) {
+                    orphan_ids.insert(thread.id.clone());
+                    cascade.insert(thread.id.clone());
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+        t3_deleted_count = deleted.len();
+        t3_orphans_count = orphan_ids.len();
+
+        let mut selected = deleted;
+        if include_orphans {
+            selected.extend(orphan_ids);
+        }
+
+        for native in &t3.natives {
+            let Some(agent) = Agent::from_t3_driver(&native.driver) else {
+                if roots.scope.includes(Workbench::T3) && selected.contains(&native.thread) {
+                    candidates.push(Candidate {
+                        owner_thread: native.thread.clone(),
+                        agent_or_driver: native.driver.clone(),
+                        agent: None,
+                        native_id: native.native_id.clone(),
+                    });
+                }
+                continue;
+            };
+            if native.status == "active" {
+                insert_set(&mut active_natives, agent, &native.native_id);
+            }
+            if !selected.contains(&native.thread) {
+                insert_set(&mut alive_t3, agent, &native.native_id);
+            } else if roots.scope.includes(Workbench::T3) {
+                candidates.push(Candidate {
+                    owner_thread: native.thread.clone(),
+                    agent_or_driver: native.driver.clone(),
+                    agent: Some(agent),
+                    native_id: native.native_id.clone(),
+                });
+            }
+        }
+        if roots.scope.includes(Workbench::T3) {
+            for thread in &t3.threads {
+                if selected.contains(&thread.id) {
+                    titles.insert(thread.id.clone(), thread.title.clone());
+                }
+            }
+        }
+    }
+
+    // ---------- 2. 分析 Kettu ----------
+    if let Some(kettu) = &kettu_data {
+        let live_ids: HashSet<&str> = kettu.sessions.iter().map(|s| s.id.as_str()).collect();
+        let mut orphan_ids: HashSet<String> = HashSet::new();
+        loop {
+            let mut added = false;
+            for session in &kettu.sessions {
+                if orphan_ids.contains(&session.id) {
+                    continue;
+                }
+                if let Some(parent) = &session.parent_id
+                    && (!live_ids.contains(parent.as_str()) || orphan_ids.contains(parent))
+                {
+                    orphan_ids.insert(session.id.clone());
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+        kettu_orphans_count = orphan_ids.len();
+
+        // 标记 Kettu 运行中/预热中的原生会话。
+        for raw_active in &kettu.active_natives {
+            for agent in Agent::ALL {
+                insert_set(&mut active_natives, agent, raw_active);
+            }
+        }
+
+        // 记录仍存活在 Kettu 中的全部原生会话（包含 earlier 与 importInfo 关联会话）。
+        for session in &kettu.sessions {
+            let is_selected_orphan = include_orphans && orphan_ids.contains(&session.id);
+            if is_selected_orphan {
+                if roots.scope.includes(Workbench::Kettu) {
+                    let owner = format!("kettu:{}", session.id);
+                    titles.insert(owner.clone(), session.custom_title.clone().or_else(|| session.title.clone()));
+                    if !session.acp_session_id.is_empty() {
+                        candidates.push(Candidate {
+                            owner_thread: owner.clone(),
+                            agent_or_driver: session.agent_id.clone(),
+                            agent: Agent::from_kettu_agent(&session.agent_id),
+                            native_id: session.acp_session_id.clone(),
+                        });
+                    }
+                    for (earlier_agent, earlier_id) in &session.earlier {
+                        candidates.push(Candidate {
+                            owner_thread: owner.clone(),
+                            agent_or_driver: earlier_agent.clone(),
+                            agent: Agent::from_kettu_agent(earlier_agent),
+                            native_id: earlier_id.clone(),
+                        });
+                    }
+                }
+                continue;
+            }
+
+            if !session.acp_session_id.is_empty()
+                && let Some(agent) = Agent::from_kettu_agent(&session.agent_id)
+            {
+                insert_set(&mut alive_kettu, agent, &session.acp_session_id);
+            }
+            for (earlier_agent, earlier_id) in &session.earlier {
+                if let Some(agent) = Agent::from_kettu_agent(earlier_agent) {
+                    insert_set(&mut alive_kettu, agent, earlier_id);
+                }
+            }
+            if let Some((source_harness, source_sid)) = &session.import_source
+                && let Some(agent) = Agent::from_kettu_agent(source_harness)
+            {
+                insert_set(&mut alive_kettu, agent, source_sid);
+            }
+        }
+
+        // 预先将存活的 Antigravity 父会话保护向下传递给其所有子智能体，防止 `ob-sub:` 误命中存活父会话的子智能体。
+        let agy_bases: Vec<PathBuf> = antigravity_dirs
+            .iter()
+            .flat_map(|r| antigravity_bases(r))
+            .collect();
+        let agy_children = antigravity_children(&agy_bases);
+        if let Some(set) = alive_kettu.get_mut(&Agent::Antigravity) {
+            propagate_protected(&agy_children, set);
+        }
+        if let Some(set) = alive_t3.get_mut(&Agent::Antigravity) {
+            propagate_protected(&agy_children, set);
+        }
+
+        // 从 usage.db (`source = 'kettu'`) 提取已从 Kettu 删除的会话。
+        let mut deleted_kettu_threads: HashSet<String> = HashSet::new();
+        for rec in &kettu.recorded {
+            if let Some(sid) = &rec.kettu_session_id
+                && live_ids.contains(sid.as_str())
+                && !(include_orphans && orphan_ids.contains(sid))
+            {
+                continue;
+            }
+            let agent = Agent::from_kettu_agent(&rec.agent_id);
+            // 对 `ob-sub:` 子智能体行，若它已被存活父会话保护则静默跳过（本就不属于已删除会话）。
+            if rec.is_subagent_row
+                && let Some(a) = agent
+                && (alive_kettu.get(&a).is_some_and(|s| s.contains(&rec.native_id))
+                    || alive_t3.get(&a).is_some_and(|s| s.contains(&rec.native_id))
+                    || active_natives.get(&a).is_some_and(|s| s.contains(&rec.native_id)))
+            {
+                continue;
+            }
+            deleted_kettu_threads.insert(rec.owner_key.clone());
+            if roots.scope.includes(Workbench::Kettu) {
+                titles.entry(rec.owner_key.clone()).or_insert(None);
+                candidates.push(Candidate {
+                    owner_thread: rec.owner_key.clone(),
+                    agent_or_driver: rec.agent_id.clone(),
+                    agent,
+                    native_id: rec.native_id.clone(),
+                });
+            }
+        }
+        kettu_deleted_count = deleted_kettu_threads.len();
+    }
+
+    let deleted_total = (if roots.scope.includes(Workbench::T3) { t3_deleted_count } else { 0 })
+        + (if roots.scope.includes(Workbench::Kettu) { kettu_deleted_count } else { 0 });
+    let orphans_total = (if roots.scope.includes(Workbench::T3) { t3_orphans_count } else { 0 })
+        + (if roots.scope.includes(Workbench::Kettu) { kettu_orphans_count } else { 0 });
+
     let mut plan = Plan {
-        deleted: deleted.len(),
-        orphans,
+        workbenches,
+        detected_workbenches,
+        deleted: deleted_total,
+        t3_deleted: t3_deleted_count,
+        kettu_deleted: kettu_deleted_count,
+        orphans: orphans_total,
         with_orphans: include_orphans,
         unsupported: 0,
-        notes: Vec::new(),
+        notes,
         items: Vec::new(),
-        titles: t3.threads.iter().filter(|thread| selected.contains(&thread.id))
-            .map(|thread| (thread.id.clone(), thread.title.clone())).collect(),
+        titles,
         native_titles: BTreeMap::new(),
         native_threads: BTreeMap::new(),
     };
-    let mut native_titles: BTreeMap<Agent, BTreeMap<String, String>> = BTreeMap::new();
-    for native in &t3.natives {
-        if !selected.contains(&native.thread) {
-            continue;
-        }
-        let Some(agent) = agent_of(&native.driver) else {
+
+    let mut ids: BTreeMap<Agent, IdMap> = BTreeMap::new();
+    let mut noted_skips: HashSet<(String, String)> = HashSet::new();
+    for cand in candidates {
+        let Some(agent) = cand.agent else {
             plan.unsupported += 1;
             continue;
         };
-        let shared = owners[native.native_id.as_str()].iter().any(|t| !selected.contains(*t));
-        let id = native.native_id.chars().take(50).collect::<String>();
-        if shared {
-            plan.notes.push(format!("跳过 {} 会话 {id}：仍被未删除的 T3 会话使用", native.driver));
-        } else if native.status == "active" {
-            plan.notes.push(format!("跳过 {} 会话 {id}：该智能体会话仍在运行", native.driver));
+        let check_keys = if agent == Agent::Pi {
+            pi_index.aliases(&cand.native_id)
         } else {
-            ids.entry(agent).or_default().entry(native.native_id.clone()).or_default().insert(native.thread.clone());
-        }
-    }
-    // 子会话、子线程的查找不能越过被未删除会话引用或仍在运行的原生会话。
-    let mut protected: HashSet<String> = owners
-        .iter()
-        .filter(|(_, o)| o.iter().any(|t| !selected.contains(*t)))
-        .map(|(id, _)| (*id).to_owned())
-        .collect();
-    for native in &t3.natives {
-        if native.status == "active" {
-            protected.insert(native.native_id.clone());
+            vec![cand.native_id.clone()]
+        };
+        let in_t3 = alive_t3
+            .get(&agent)
+            .is_some_and(|set| check_keys.iter().any(|k| set.contains(k)));
+        let in_kettu = alive_kettu
+            .get(&agent)
+            .is_some_and(|set| check_keys.iter().any(|k| set.contains(k)));
+        let is_active = active_natives
+            .get(&agent)
+            .is_some_and(|set| check_keys.iter().any(|k| set.contains(k)));
+
+        let short_id: String = cand.native_id.chars().take(50).collect();
+        if in_t3 {
+            if noted_skips.insert((cand.agent_or_driver.clone(), cand.native_id.clone())) {
+                plan.notes
+                    .push(format!("跳过 {} 会话 {short_id}：仍被未删除的 T3 会话使用", cand.agent_or_driver));
+            }
+        } else if in_kettu {
+            if noted_skips.insert((cand.agent_or_driver.clone(), cand.native_id.clone())) {
+                plan.notes
+                    .push(format!("跳过 {} 会话 {short_id}：仍被未删除的 Kettu 会话使用", cand.agent_or_driver));
+            }
+        } else if is_active {
+            if noted_skips.insert((cand.agent_or_driver.clone(), cand.native_id.clone())) {
+                plan.notes
+                    .push(format!("跳过 {} 会话 {short_id}：该智能体会话仍在运行", cand.agent_or_driver));
+            }
+        } else {
+            ids.entry(agent)
+                .or_default()
+                .entry(cand.native_id)
+                .or_default()
+                .insert(cand.owner_thread);
         }
     }
 
+    let protected_for = |agent: Agent| -> HashSet<String> {
+        let mut set = HashSet::new();
+        for map in [&alive_t3, &alive_kettu, &active_natives] {
+            if let Some(items) = map.get(&agent) {
+                set.extend(items.iter().cloned());
+            }
+        }
+        set
+    };
+
+    let mut native_titles: BTreeMap<Agent, BTreeMap<String, String>> = BTreeMap::new();
     if let Some(map) = ids.get_mut(&Agent::Claude) {
-        scan_claude(&roots.claude, map, native_titles.entry(Agent::Claude).or_default(), &mut plan.items);
+        for dir in &claude_dirs {
+            scan_claude(dir, map, native_titles.entry(Agent::Claude).or_default(), &mut plan.items);
+        }
     }
     if let Some(map) = ids.get_mut(&Agent::Codex) {
-        scan_codex(
-            &roots.codex,
-            map,
-            native_titles.entry(Agent::Codex).or_default(),
-            &protected,
-            &mut plan.items,
-            &mut plan.notes,
-        );
+        let protected = protected_for(Agent::Codex);
+        for dir in &codex_dirs {
+            scan_codex(
+                dir,
+                map,
+                native_titles.entry(Agent::Codex).or_default(),
+                &protected,
+                &mut plan.items,
+                &mut plan.notes,
+            );
+        }
     }
     if let Some(map) = ids.get_mut(&Agent::Pi) {
-        scan_pi(
-            &roots.pi,
+        let protected = protected_for(Agent::Pi);
+        scan_pi_all(
+            &pi_dirs,
+            &pi_index,
             map,
             native_titles.entry(Agent::Pi).or_default(),
             &protected,
@@ -503,10 +1166,23 @@ pub fn build(roots: &Roots, include_orphans: bool) -> Result<Plan, String> {
         );
     }
     if let Some(map) = ids.get_mut(&Agent::Antigravity) {
+        let protected = protected_for(Agent::Antigravity);
+        let refs: Vec<&Path> = antigravity_dirs.iter().map(PathBuf::as_path).collect();
         scan_antigravity(
-            &[&roots.antigravity, &roots.antigravity_user],
+            &refs,
             map,
             native_titles.entry(Agent::Antigravity).or_default(),
+            &protected,
+            &mut plan.items,
+            &mut plan.notes,
+        );
+    }
+    if let Some(map) = ids.get_mut(&Agent::OpenCode) {
+        let protected = protected_for(Agent::OpenCode);
+        scan_opencode(
+            &opencode_dirs,
+            map,
+            native_titles.entry(Agent::OpenCode).or_default(),
             &protected,
             &mut plan.items,
             &mut plan.notes,
@@ -520,12 +1196,11 @@ pub fn build(roots: &Roots, include_orphans: bool) -> Result<Plan, String> {
 // ---------- Claude ----------
 
 /// 从会话转录里读 Claude 自己记的标题：自定义标题、智能体名称，最后才是第一句用户输入。
-fn claude_title(path: &Path) -> Option<String> {
+pub(crate) fn claude_title(path: &Path) -> Option<String> {
     let file = File::open(path).ok()?;
     let (mut custom, mut agent, mut summary, mut user) = (None, None, None, None);
     for line in BufReader::new(file).split(b'\n') {
         let Ok(line) = line else { break };
-        // 只解析可能带标题的行，避免逐行解析体积很大的对话内容。
         let interesting = ["custom-title", "agent-name", "\"summary\""]
             .iter()
             .any(|needle| contains(&line, needle.as_bytes()))
@@ -559,7 +1234,7 @@ fn claude_titles(project_dirs: &[PathBuf], ids: &IdMap, titles: &mut BTreeMap<St
             continue;
         };
         if let Some(title) = claude_title(&path) {
-            titles.insert(id.clone(), title);
+            titles.entry(id.clone()).or_insert(title);
         }
     }
 }
@@ -568,7 +1243,6 @@ fn scan_claude(root: &Path, ids: &IdMap, titles: &mut BTreeMap<String, String>, 
     let projects = root.join("projects");
     let project_dirs = entries(&projects);
     claude_titles(&project_dirs, ids, titles);
-    // 以会话 ID 命名的目录：里面有子智能体的转录，整个目录一起处理。
     let mut session_dirs: Vec<PathBuf> = Vec::new();
     for project in &project_dirs {
         for dir in entries(project) {
@@ -662,7 +1336,7 @@ fn codex_children(state: Option<&Path>) -> HashMap<String, Vec<String>> {
 }
 
 /// 选择编号最大的 Codex 状态库（例如 `state_10.sqlite` 优先于 `state_9.sqlite`）。
-fn codex_state_db(root: &Path) -> Option<PathBuf> {
+pub(crate) fn codex_state_db(root: &Path) -> Option<PathBuf> {
     entries(root)
         .into_iter()
         .filter_map(|path| {
@@ -704,7 +1378,7 @@ fn codex_titles(state: Option<&Path>, ids: &IdMap, titles: &mut BTreeMap<String,
         };
         for (id, values) in rows.flatten() {
             if let Some(title) = values.iter().flatten().find_map(|text| clip(text, 60)) {
-                titles.insert(id, title);
+                titles.entry(id).or_insert(title);
             }
         }
     }
@@ -718,19 +1392,21 @@ fn scan_codex(
     items: &mut Vec<Item>,
     notes: &mut Vec<String>,
 ) {
-    // 逐层向下找出子线程，但不越过受保护（仍被使用或仍在运行）的会话。
     let state = codex_state_db(root);
-    codex_titles(state.as_deref(), ids, titles);
     let children = codex_children(state.as_deref());
+    let mut local_protected = protected.clone();
+    propagate_protected(&children, &mut local_protected);
+
     let mut frontier: Vec<String> = ids.keys().cloned().collect();
     while let Some(parent) = frontier.pop() {
         for child in children.get(&parent).into_iter().flatten() {
-            if !ids.contains_key(child) && !protected.contains(child) {
+            if !ids.contains_key(child) && !local_protected.contains(child) {
                 ids.insert(child.clone(), ids[&parent].clone());
                 frontier.push(child.clone());
             }
         }
     }
+    codex_titles(state.as_deref(), ids, titles);
 
     for sub in ["sessions", "archived_sessions"] {
         walk(&root.join(sub), 5, &mut |path| {
@@ -759,7 +1435,6 @@ fn scan_codex(
             continue;
         };
         for table in tables {
-            // Codex 的 rollout 迁移扫描游标不是会话记录。
             if table == "rollout_migration_state" || table.starts_with("sqlite_") || table.starts_with("_sqlx") {
                 continue;
             }
@@ -794,7 +1469,7 @@ fn scan_codex(
 // ---------- Pi ----------
 
 /// Pi 的会话文件没有标题字段，用第一句用户输入代替。
-fn pi_title(path: &Path) -> Option<String> {
+pub(crate) fn pi_title(path: &Path) -> Option<String> {
     let file = File::open(path).ok()?;
     let mut reader = BufReader::new(file);
     let mut line = Vec::new();
@@ -833,85 +1508,128 @@ fn collect_string_values<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
     }
 }
 
-fn scan_pi(
-    root: &Path,
+fn scan_pi_all(
+    pi_roots: &[PathBuf],
+    pi_index: &PiIndex,
     ids: &IdMap,
     titles: &mut BTreeMap<String, String>,
     protected: &HashSet<String>,
     items: &mut Vec<Item>,
     notes: &mut Vec<String>,
 ) {
-    // T3 把 Pi 的原生会话记成会话文件的完整路径。
-    let known_paths: HashSet<PathBuf> = ids.keys().map(PathBuf::from).collect();
-    let protected_paths: HashSet<PathBuf> = protected.iter().map(PathBuf::from).collect();
+    let mut emitted_files: HashSet<String> = HashSet::new();
+    let is_protected_path = |path: &Path| -> bool {
+        let raw = path.to_string_lossy();
+        protected.contains(raw.as_ref()) || protected.contains(&normalize_path_key(path))
+    };
+
     for id in ids.keys() {
-        let path = PathBuf::from(id);
-        if !path.is_file() {
-            continue;
+        let looks_like_path = id.contains('/') || id.contains('\\') || id.ends_with(".jsonl");
+        if looks_like_path {
+            let path = PathBuf::from(id);
+            if !path.is_file() {
+                continue;
+            }
+            let Some(owner_root) = pi_roots.iter().find(|r| path.starts_with(r)) else {
+                notes.push(format!("跳过 Pi 会话 {}：路径不在数据目录内", path.display()));
+                continue;
+            };
+            if is_protected_path(&path) {
+                continue;
+            }
+            if let Some(title) = pi_title(&path) {
+                titles.entry(id.clone()).or_insert(title);
+            }
+            emitted_files.insert(normalize_path_key(&path));
+            items.push(Item::deleted(Agent::Pi, "会话文件", path, owner_root, vec![id.clone()]));
+        } else if let Some(files) = pi_index.uuid_to_files.get(id) {
+            for (path, owner_root) in files {
+                if !path.is_file() || is_protected_path(path) {
+                    continue;
+                }
+                let key = normalize_path_key(path);
+                if !emitted_files.insert(key) {
+                    continue;
+                }
+                if let Some(title) = pi_title(path) {
+                    titles.entry(id.clone()).or_insert(title);
+                }
+                items.push(Item::deleted(
+                    Agent::Pi,
+                    "会话文件",
+                    path.clone(),
+                    owner_root,
+                    vec![id.clone()],
+                ));
+            }
         }
-        if !path.starts_with(root) {
-            notes.push(format!("跳过 Pi 会话 {}：路径不在数据目录内", path.display()));
-            continue;
-        }
-        if let Some(title) = pi_title(&path) {
-            titles.insert(id.clone(), title);
-        }
-        items.push(Item::deleted(Agent::Pi, "会话文件", path, root, vec![id.clone()]));
     }
-    // 文件头（除自身 id 字段外）提到目标会话的其他文件，多半是子会话。
-    // Pi 的会话 ID 可能带着路径，所以同时用文件名和末尾的 UUID 去匹配。
-    let tokens: Vec<_> = ids
+
+    // 查找头信息引用了已删除父会话的子会话文件（兼容完整路径与裸 UUID）。
+    let tokens: Vec<(&String, String)> = ids
         .keys()
-        .filter_map(|id| Path::new(id).file_stem().map(|s| (id, s.to_string_lossy().into_owned())))
-        .flat_map(|(id, stem)| {
-            let tail: String = stem.chars().rev().take(36).collect::<Vec<_>>().into_iter().rev().collect();
-            [(id, stem), (id, tail)]
+        .flat_map(|id| {
+            let mut out = Vec::new();
+            if let Some(stem) = Path::new(id).file_stem().map(|s| s.to_string_lossy().into_owned()) {
+                let tail: String = stem.chars().rev().take(36).collect::<Vec<_>>().into_iter().rev().collect();
+                out.push((id, stem));
+                if !out.iter().any(|(_, t)| t == &tail) {
+                    out.push((id, tail));
+                }
+            } else {
+                out.push((id, id.clone()));
+            }
+            out
         })
         .filter(|(_, token)| token.len() >= 8)
         .collect();
-    walk(&root.join("sessions"), 4, &mut |path| {
-        if !has_extension(path, "jsonl")
-            || known_paths.contains(path)
-            || protected_paths.contains(path)
-            || protected.contains(&path.to_string_lossy().into_owned())
-        {
-            return;
-        }
-        let Ok(mut reader) = File::open(path).map(BufReader::new) else { return };
-        let mut head = Vec::new();
-        if reader.read_until(b'\n', &mut head).is_err() {
-            return;
-        }
-        let Ok(value) = serde_json::from_slice::<Value>(&head) else { return };
-        if let Some(self_id) = value.get("id").and_then(Value::as_str)
-            && protected.contains(self_id)
-        {
-            return;
-        }
-        let mut fields = Vec::new();
-        collect_string_values(&value, &mut fields);
-        let mut seen = HashSet::new();
-        let matched: Vec<_> = tokens
-            .iter()
-            .filter(|(_, token)| fields.iter().any(|field| field.contains(token.as_str())))
-            .filter(|(id, _)| seen.insert((*id).clone()))
-            .map(|(id, _)| (*id).clone())
-            .collect();
-        if !matched.is_empty() {
-            items.push(Item::deleted(Agent::Pi, "会话文件", path.to_path_buf(), root, matched));
-        }
-    });
+
+    for root in pi_roots {
+        walk(&root.join("sessions"), 4, &mut |path| {
+            if !has_extension(path, "jsonl") || is_protected_path(path) {
+                return;
+            }
+            let norm = normalize_path_key(path);
+            if emitted_files.contains(&norm) {
+                return;
+            }
+            let Ok(mut reader) = File::open(path).map(BufReader::new) else { return };
+            let mut head = Vec::new();
+            if reader.read_until(b'\n', &mut head).is_err() {
+                return;
+            }
+            let Ok(value) = serde_json::from_slice::<Value>(&head) else { return };
+            if let Some(self_id) = value.get("id").and_then(Value::as_str)
+                && protected.contains(self_id)
+            {
+                return;
+            }
+            let mut fields = Vec::new();
+            collect_string_values(&value, &mut fields);
+            let mut seen = HashSet::new();
+            let matched: Vec<_> = tokens
+                .iter()
+                .filter(|(_, token)| fields.iter().any(|field| field.contains(token.as_str())))
+                .filter(|(id, _)| seen.insert((*id).clone()))
+                .map(|(id, _)| (*id).clone())
+                .collect();
+            if !matched.is_empty() {
+                emitted_files.insert(norm);
+                items.push(Item::deleted(Agent::Pi, "会话文件", path.to_path_buf(), root, matched));
+            }
+        });
+    }
 }
 
 // ---------- Antigravity ----------
 
-const ANTIGRAVITY_APP_DIRS: [&str; 2] = ["antigravity-acp", "antigravity-cli"];
+pub(crate) const ANTIGRAVITY_APP_DIRS: [&str; 2] = ["antigravity-acp", "antigravity-cli"];
 
 /// 一个数据根下的 Antigravity 应用目录。
 ///
-/// T3 托管时是 `<根>/<实例>/antigravity-acp`。CLI 自己放数据时，根就是 `~/.gemini`，
-/// 应用目录直接在根下，ACP 模式为 `antigravity-acp`，命令行模式为 `antigravity-cli`。
-fn antigravity_bases(root: &Path) -> Vec<PathBuf> {
+/// T3 托管时是 `<根>/<实例>/antigravity-acp`；CLI 默认是 `~/.gemini/antigravity-{acp,cli}`；
+/// Kettu 多账号隔离目录时则是 `<configDir>/.gemini/antigravity-{acp,cli}`。
+pub(crate) fn antigravity_bases(root: &Path) -> Vec<PathBuf> {
     let mut bases = Vec::new();
     if root.file_name().is_some_and(|name| ANTIGRAVITY_APP_DIRS.contains(&name.to_str().unwrap_or("")))
         && root.is_dir()
@@ -992,17 +1710,23 @@ fn scan_antigravity(
         .map(|root| {
             let bases = antigravity_bases(root)
                 .into_iter()
-                .filter(|base| seen.insert(base.clone()))
+                .filter(|base| {
+                    let key = base.canonicalize().unwrap_or_else(|_| base.clone());
+                    seen.insert(key)
+                })
                 .collect();
             (*root, bases)
         })
         .collect();
     let bases: Vec<PathBuf> = grouped.iter().flat_map(|(_, bases)| bases.clone()).collect();
     let children = antigravity_children(&bases);
+    let mut local_protected = protected.clone();
+    propagate_protected(&children, &mut local_protected);
+
     let mut frontier: Vec<String> = ids.keys().cloned().collect();
     while let Some(parent) = frontier.pop() {
         for child in children.get(&parent).into_iter().flatten() {
-            if !ids.contains_key(child) && !protected.contains(child) {
+            if !ids.contains_key(child) && !local_protected.contains(child) {
                 ids.insert(child.clone(), ids[&parent].clone());
                 frontier.push(child.clone());
             }
@@ -1078,19 +1802,240 @@ fn scan_antigravity(
     }
 }
 
+// ---------- OpenCode ----------
+
+/// 在一个 OpenCode 数据根目录下定位所有 `opencode.db`。
+pub(crate) fn opencode_dbs(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for candidate in [
+        root.join("opencode.db"),
+        root.join("opencode").join("opencode.db"),
+        root.join(".local").join("share").join("opencode").join("opencode.db"),
+    ] {
+        if candidate.is_file() {
+            out.push(candidate);
+        }
+    }
+    out
+}
+
+fn opencode_children(dbs: &[PathBuf]) -> HashMap<String, Vec<String>> {
+    let mut children: HashMap<String, Vec<String>> = HashMap::new();
+    for db in dbs {
+        let Ok(con) = open_immutable(db) else { continue };
+        let Ok(tables) = table_names(&con) else { continue };
+        for table in ["session_v2", "session"] {
+            if tables.iter().any(|t| t == table)
+                && column_names(&con, table)
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|c| c == "parent_id")
+                && let Ok(rows) = pairs(
+                    &con,
+                    &format!("select id, parent_id from {table} where parent_id is not null and parent_id != ''"),
+                )
+            {
+                for (child, parent) in rows {
+                    children.entry(parent).or_default().push(child);
+                }
+            }
+        }
+    }
+    children
+}
+
+fn opencode_titles(con: &Connection, table: &str, ids: &[String], titles: &mut BTreeMap<String, String>) {
+    let cols = column_names(con, table).unwrap_or_default();
+    if !cols.iter().any(|c| c == "id") || !cols.iter().any(|c| c == "title") || ids.is_empty() {
+        return;
+    }
+    for chunk in ids.chunks(400) {
+        let (where_sql, params) = where_in(&["id".to_owned()], chunk);
+        let sql = format!("select id, title from {} where {where_sql}", quote_ident(table));
+        let Ok(mut stmt) = con.prepare(&sql) else { continue };
+        let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(params), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        }) else {
+            continue;
+        };
+        for (id, title) in rows.flatten() {
+            if let Some(title) = title.as_deref().and_then(|t| clip(t, 60)) {
+                titles.entry(id).or_insert(title);
+            }
+        }
+    }
+}
+
+/// 返回按「子表优先、主表最后」排序的待检查表列表，同时排除虚拟表（如 FTS5 `session_search`）及其影子表。
+fn opencode_cleanable_tables(con: &Connection) -> rusqlite::Result<Vec<(String, Vec<String>)>> {
+    let mut stmt = con.prepare("select name, coalesce(sql, '') from sqlite_master where type='table'")?;
+    let raw: Vec<(String, String)> = stmt
+        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let virtual_prefixes: Vec<String> = raw
+        .iter()
+        .filter(|(_, sql)| sql.trim_start().to_ascii_uppercase().starts_with("CREATE VIRTUAL TABLE"))
+        .map(|(name, _)| name.clone())
+        .collect();
+
+    let mut children = Vec::new();
+    let mut parents = Vec::new();
+    for (table, _) in raw {
+        if table.starts_with("sqlite_")
+            || table.starts_with("__drizzle")
+            || table == "schema_migrations"
+            || virtual_prefixes
+                .iter()
+                .any(|v| &table == v || table.starts_with(&format!("{v}_")))
+        {
+            continue;
+        }
+        let cols = column_names(con, &table).unwrap_or_default();
+        if table == "session_v2" || table == "session" {
+            if cols.iter().any(|c| c == "id") {
+                parents.push((table, vec!["id".to_owned()]));
+            }
+        } else if cols.iter().any(|c| c == "session_id") {
+            children.push((table, vec!["session_id".to_owned()]));
+        }
+    }
+    // `part` / `session_part` 依赖 `message` / `session_message`，排在前面可兼容外键约束。
+    children.sort_by_key(|(name, _)| {
+        if name.contains("part") {
+            0
+        } else if name.contains("message") {
+            1
+        } else {
+            2
+        }
+    });
+    children.extend(parents);
+    Ok(children)
+}
+
+fn scan_opencode(
+    roots: &[PathBuf],
+    ids: &mut IdMap,
+    titles: &mut BTreeMap<String, String>,
+    protected: &HashSet<String>,
+    items: &mut Vec<Item>,
+    notes: &mut Vec<String>,
+) {
+    let mut seen_dbs = HashSet::new();
+    let grouped: Vec<(&Path, Vec<PathBuf>)> = roots
+        .iter()
+        .map(|root| {
+            let dbs = opencode_dbs(root)
+                .into_iter()
+                .filter(|db| {
+                    let key = db.canonicalize().unwrap_or_else(|_| db.clone());
+                    seen_dbs.insert(key)
+                })
+                .collect();
+            (root.as_path(), dbs)
+        })
+        .collect();
+    let all_dbs: Vec<PathBuf> = grouped.iter().flat_map(|(_, dbs)| dbs.clone()).collect();
+    let children = opencode_children(&all_dbs);
+    let mut local_protected = protected.clone();
+    propagate_protected(&children, &mut local_protected);
+
+    let mut frontier: Vec<String> = ids.keys().cloned().collect();
+    while let Some(parent) = frontier.pop() {
+        for child in children.get(&parent).into_iter().flatten() {
+            if !ids.contains_key(child) && !local_protected.contains(child) {
+                ids.insert(child.clone(), ids[&parent].clone());
+                frontier.push(child.clone());
+            }
+        }
+    }
+
+    let all_ids: Vec<String> = ids.keys().cloned().collect();
+    if all_ids.is_empty() {
+        return;
+    }
+
+    for (root, dbs) in &grouped {
+        for db in dbs {
+            let con = match open_immutable(db) {
+                Ok(con) => con,
+                Err(error) => {
+                    notes.push(format!("无法读取 {}：{error}", db.display()));
+                    continue;
+                }
+            };
+            let Ok(tables) = opencode_cleanable_tables(&con) else {
+                notes.push(format!("无法读取 {} 中的表", db.display()));
+                continue;
+            };
+            for (table, _) in &tables {
+                if table == "session_v2" || table == "session" {
+                    opencode_titles(&con, table, &all_ids, titles);
+                }
+            }
+            for (table, cols) in tables {
+                if let Ok(matches) = matching_rows(&con, &table, &cols, &all_ids)
+                    && matches.lines > 0
+                {
+                    let action = Action::SqliteRows { table, cols, ids: all_ids.clone() };
+                    items.push(Item::counted(Agent::OpenCode, "sqlite 行", db.clone(), root, action, matches));
+                }
+            }
+        }
+
+        // 兼容早期 OpenCode 1.0 基于 `storage/` 的 JSON 文件存储。
+        let storage = root.join("storage");
+        if storage.is_dir() {
+            walk(&storage.join("session"), 3, &mut |path| {
+                if !has_extension(path, "json") {
+                    return;
+                }
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                    && ids.contains_key(stem)
+                {
+                    if let Ok(raw) = fs::read_to_string(path)
+                        && let Ok(val) = serde_json::from_str::<Value>(&raw)
+                        && let Some(title) = text_field(&val, "title", 60)
+                    {
+                        titles.entry(stem.to_owned()).or_insert(title);
+                    }
+                    items.push(Item::deleted(
+                        Agent::OpenCode,
+                        "会话文件",
+                        path.to_path_buf(),
+                        root,
+                        vec![stem.to_owned()],
+                    ));
+                }
+            });
+            for id in &all_ids {
+                let msg_dir = storage.join("message").join(id);
+                if msg_dir.is_dir() {
+                    items.push(Item::deleted(
+                        Agent::OpenCode,
+                        "会话消息目录",
+                        msg_dir,
+                        root,
+                        vec![id.clone()],
+                    ));
+                }
+                for (sub, kind) in [("session_diff", "会话差异文件"), ("todo", "待办列表")] {
+                    let f = storage.join(sub).join(format!("{id}.json"));
+                    if f.is_file() {
+                        items.push(Item::deleted(Agent::OpenCode, kind, f, root, vec![id.clone()]));
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn test_roots(base: &Path) -> Roots {
-        Roots {
-            t3_db: base.join("statev2.sqlite"),
-            claude: base.join("claude"),
-            codex: base.join("codex"),
-            pi: base.join("pi"),
-            antigravity: base.join("antigravity"),
-            antigravity_user: base.join("gemini"),
-        }
+        Roots::for_test(base)
     }
 
     #[test]
@@ -1155,7 +2100,6 @@ mod tests {
             )
             .unwrap();
         drop(state);
-        // 确认数字版本号比较：state_10.sqlite 必须优先于 state_9.sqlite。
         Connection::open(roots.codex.join("state_9.sqlite")).unwrap();
         assert_eq!(
             codex_state_db(&roots.codex).unwrap().file_name().unwrap(),
@@ -1242,5 +2186,142 @@ mod tests {
         assert!(paths.contains(&child_free));
         assert!(!paths.contains(&child_protected));
         assert!(!paths.contains(&outside));
+    }
+
+    #[test]
+    fn kettu_usage_provenance_and_cross_workbench_protection() {
+        fs::create_dir_all("target").unwrap();
+        let dir = tempfile::tempdir_in("target").unwrap();
+        let roots = test_roots(dir.path());
+
+        // 1. 构造 Kettu：包含 1 个存活会话、1 个已删多账号 Claude 会话、1 个已删 Pi 会话（UUID）、
+        //    1 个已在 Kettu 删除但仍在 T3 存活的共享会话，以及 1 个终端 CLI 独立会话（source='log'，绝不能删）。
+        let isolated_claude = dir.path().join("kettu-agents").join("claude-code~work");
+        fs::create_dir_all(isolated_claude.join("projects").join("demo")).unwrap();
+        fs::write(
+            isolated_claude.join("projects").join("demo").join("claude-del-work.jsonl"),
+            "{\"type\":\"custom-title\",\"customTitle\":\"多账号已删会话\"}\n",
+        )
+        .unwrap();
+
+        fs::create_dir_all(roots.claude.join("projects").join("demo")).unwrap();
+        for name in ["claude-alive.jsonl", "claude-cli-log.jsonl", "claude-shared-t3.jsonl"] {
+            fs::write(roots.claude.join("projects").join("demo").join(name), "{}\n").unwrap();
+        }
+
+        let pi_sessions = roots.pi.join("sessions").join("--repo--");
+        fs::create_dir_all(&pi_sessions).unwrap();
+        let pi_del_file = pi_sessions.join("2026-04-01_pi-uuid-deleted-1234.jsonl");
+        let pi_shared_file = pi_sessions.join("2026-04-01_pi-uuid-shared-5678.jsonl");
+        fs::write(&pi_del_file, "{\"type\":\"session\",\"id\":\"pi-uuid-deleted-1234\"}\n").unwrap();
+        fs::write(&pi_shared_file, "{\"type\":\"session\",\"id\":\"pi-uuid-shared-5678\"}\n").unwrap();
+
+        // OpenCode v2 数据库 + 子智能体级联
+        fs::create_dir_all(&roots.opencode).unwrap();
+        let oc_db = Connection::open(roots.opencode.join("opencode.db")).unwrap();
+        oc_db
+            .execute_batch(
+                "create table session_v2 (id text primary key, parent_id text, title text);
+                 create table session_message (id text primary key, session_id text);
+                 create table session_part (id text primary key, session_id text);
+                 insert into session_v2 values
+                     ('oc-del', null, 'OpenCode 已删主会话'),
+                     ('oc-child', 'oc-del', 'OpenCode 子会话'),
+                     ('oc-cli-only', null, '终端独立 OpenCode 会话');
+                 insert into session_message values ('m1', 'oc-del'), ('m2', 'oc-child'), ('m3', 'oc-cli-only');
+                 insert into session_part values ('p1', 'oc-del'), ('p2', 'oc-child'), ('p3', 'oc-cli-only');",
+            )
+            .unwrap();
+        drop(oc_db);
+
+        fs::create_dir_all(roots.kettu_dir.join("state")).unwrap();
+        fs::write(
+            roots.kettu_dir.join("settings.json"),
+            serde_json::json!({
+                "addedAgents": [
+                    { "id": "claude-code~work", "name": "Work", "configDir": isolated_claude }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            roots.kettu_dir.join("state").join("sessions.json"),
+            serde_json::json!({
+                "version": 1,
+                "sessions": [
+                    {
+                        "id": "k-alive",
+                        "agentId": "claude-code",
+                        "acpSessionId": "claude-alive",
+                        "projectPath": "/demo",
+                        "origin": "user"
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let usage = Connection::open(roots.kettu_dir.join("state").join("usage.db")).unwrap();
+        usage
+            .execute_batch(
+                "create table usage (key text primary key, source text, agent_id text, session_id text);
+                 insert into usage values
+                     ('ob:k-alive:t1:m', 'kettu', 'claude-code', 'claude-alive'),
+                     ('ob:k-del-work:t1:m', 'kettu', 'claude-code~work', 'claude-del-work'),
+                     ('ob:k-del-pi:t1:m', 'kettu', 'pi', 'pi-uuid-deleted-1234'),
+                     ('ob:k-shared-pi:t1:m', 'kettu', 'pi', 'pi-uuid-shared-5678'),
+                     ('ob:k-shared-claude:t1:m', 'kettu', 'claude-code', 'claude-shared-t3'),
+                     ('ob:k-del-oc:t1:m', 'kettu', 'opencode', 'oc-del'),
+                     ('log:cli-1', 'log', 'claude-code', 'claude-cli-log'),
+                     ('log:cli-2', 'log', 'opencode', 'oc-cli-only');",
+            )
+            .unwrap();
+        drop(usage);
+
+        // 2. T3 仍存活持有 `claude-shared-t3` 与 `pi_shared_file`（完整路径 vs Kettu UUID）。
+        let t3_db = Connection::open(&roots.t3_db).unwrap();
+        t3_db
+            .execute_batch(
+                "create table orchestration_v2_projection_threads (thread_id, deleted_at, payload_json);
+                 create table orchestration_v2_projection_provider_threads (thread_id, provider, driver, status, payload_json);
+                 insert into orchestration_v2_projection_threads values ('t_live_1', null, '{}'), ('t_live_2', null, '{}');",
+            )
+            .unwrap();
+        for (tid, drv, nid) in [
+            ("t_live_1", "claudeAgent", "claude-shared-t3".to_owned()),
+            ("t_live_2", "pi", pi_shared_file.to_string_lossy().into_owned()),
+        ] {
+            let p = serde_json::json!({"nativeThreadRef": {"nativeId": nid}}).to_string();
+            t3_db
+                .execute(
+                    "insert into orchestration_v2_projection_provider_threads values (?1, ?2, ?2, 'idle', ?3)",
+                    rusqlite::params![tid, drv, p],
+                )
+                .unwrap();
+        }
+        drop(t3_db);
+
+        let plan = build(&roots, true).unwrap();
+        assert_eq!(plan.detected_workbenches, vec![Workbench::T3, Workbench::Kettu]);
+
+        let claude_ids = &plan.native_threads[&Agent::Claude];
+        assert!(claude_ids.contains_key("claude-del-work"));
+        assert!(!claude_ids.contains_key("claude-alive"));
+        assert!(!claude_ids.contains_key("claude-cli-log"));
+        assert!(!claude_ids.contains_key("claude-shared-t3"));
+
+        let pi_ids = &plan.native_threads[&Agent::Pi];
+        assert!(pi_ids.contains_key("pi-uuid-deleted-1234"));
+        assert!(!pi_ids.contains_key("pi-uuid-shared-5678"));
+        let item_paths: HashSet<PathBuf> = plan.items.iter().map(|i| i.path.clone()).collect();
+        assert!(item_paths.contains(&pi_del_file));
+        assert!(!item_paths.contains(&pi_shared_file));
+
+        let oc_ids = &plan.native_threads[&Agent::OpenCode];
+        assert!(oc_ids.contains_key("oc-del"));
+        assert!(oc_ids.contains_key("oc-child"));
+        assert!(!oc_ids.contains_key("oc-cli-only"));
+        assert_eq!(plan.native_titles[&Agent::OpenCode]["oc-del"], "OpenCode 已删主会话");
     }
 }

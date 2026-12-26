@@ -1,7 +1,7 @@
 智能体图标的来源
 ================
 
-assets/agents 下的图标只用来标明各个智能体（Claude、Codex、Pi、Antigravity），
+assets/agents 下的图标只用来标明各个智能体（Claude、Codex、Pi、Antigravity、OpenCode），
 各商标归其所有者。
 
 claude.png
@@ -39,3 +39,7 @@ antigravity.png
 
 pi.png
     Pi 编程智能体的标志，取自 https://pi.dev 。
+
+opencode.png
+    OpenCode 的标志，取自 anomalyco/opencode (https://github.com/anomalyco/opencode,
+    packages/identity)，Copyright (c) SST / opencode，以 MIT 许可发布（许可正文同上）。

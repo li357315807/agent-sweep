@@ -1,6 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-//! T3 Code 会话清理工具。
+//! Agent Sweep：面向 T3 Code 与 Kettu 的本地智能体会话治理工具。
 //!
 //! 在 T3 Code 里删除会话后，各智能体（Claude、Codex、Pi、Antigravity）那边往往还留着
 //! 这个会话的记录，包括会话中切换过的其他智能体，以及子智能体的记录。本工具把这些
@@ -8,12 +8,14 @@
 //!
 //! 直接运行会打开窗口。也可以在命令行使用：
 //!
-//! - `t3-cleaner --list`：只列出待清理的记录，不做改动
-//! - `t3-cleaner --clean --yes`：直接清理
-//! - `t3-cleaner --snapshot <目录>`：不开窗口，把界面渲染成图片
+//! - `agent-sweep --list`：只列出待清理的记录，不做改动
+//! - `agent-sweep --clean --yes`：直接清理
+//! - `agent-sweep --snapshot <目录>`：不开窗口，把界面渲染成图片
 
 mod clean;
 mod icons;
+mod kettu;
+mod migrate;
 mod pb;
 mod png;
 mod scan;
@@ -23,6 +25,7 @@ mod window;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
 use cpui::{App, BaseColor, Bitmap, Color, Context, IconName, Keymap, Locale, Offscreen, Options, Style, Theme, Ui};
 use scan::{Agent, Item, Plan};
@@ -38,6 +41,7 @@ cpui::actions! {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Overview,
+    Migration,
     Settings,
 }
 
@@ -60,6 +64,37 @@ struct OverviewCache {
     size: u64,
     agents: usize,
 }
+
+/// 迁移页只保留三类直观的页签，不再叠加搜索、筛选和排序控件。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MigrationTab {
+    New,
+    SyncUpdate,
+    UpToDate,
+}
+
+impl MigrationTab {
+    fn status(self) -> migrate::MigrateStatus {
+        match self {
+            Self::New => migrate::MigrateStatus::New,
+            Self::SyncUpdate => migrate::MigrateStatus::SyncUpdate,
+            Self::UpToDate => migrate::MigrateStatus::UpToDate,
+        }
+    }
+}
+
+struct MigrationListView {
+    tab: MigrationTab,
+    page: usize,
+}
+
+impl Default for MigrationListView {
+    fn default() -> Self {
+        Self { tab: MigrationTab::New, page: 0 }
+    }
+}
+
+const MIGRATION_PAGE_SIZE: usize = 10;
 
 /// 界面的状态。
 struct Cleaner {
@@ -94,6 +129,160 @@ struct Cleaner {
     clean_failures: Vec<String>,
     cache_dirty: bool,
     cache: OverviewCache,
+    migrate_direction: migrate::Direction,
+    migrate_plan: Option<migrate::MigratePlan>,
+    migrate_message: Option<String>,
+    migrate_selected: HashSet<String>,
+    migrate_list: MigrationListView,
+    migrate_preview: Option<MigrationPreview>,
+    migrate_confirming: bool,
+    migrate_rx: Option<Receiver<MigrationEvent>>,
+    migrate_cancel: Option<Arc<AtomicBool>>,
+    migrate_running: bool,
+    migrate_done: usize,
+    migrate_total: usize,
+    migrate_accum: migrate::MigrateOutcome,
+}
+
+struct MigrationEvent {
+    done: usize,
+    total: usize,
+    outcome: Option<migrate::MigrateOutcome>,
+    error: Option<String>,
+    finished: bool,
+    cancelled: bool,
+}
+
+struct MigrationPreview {
+    candidate: migrate::Candidate,
+    turns: PreviewTurns,
+}
+
+enum PreviewTurns {
+    Loading(Receiver<Result<Vec<migrate::ChatTurn>, String>>),
+    Ready(Result<Vec<migrate::ChatTurn>, String>),
+}
+
+fn start_migration(app: &mut Cleaner, direction: migrate::Direction, candidates: Vec<migrate::Candidate>) {
+    if candidates.is_empty() || app.migrate_running || app.cleaning() || app.scanning {
+        return;
+    }
+    let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_worker = Arc::clone(&cancel);
+    let roots = app.roots.clone();
+    let total = candidates.len();
+    std::thread::spawn(move || {
+        for (index, candidate) in candidates.into_iter().enumerate() {
+            if cancel_worker.load(Ordering::Relaxed) {
+                let _ = tx.send(MigrationEvent { done: index, total, outcome: None, error: None, finished: true, cancelled: true });
+                return;
+            }
+            let result = migrate::execute(&roots, direction, &[candidate]);
+            match result {
+                Ok(outcome) => {
+                    let _ = tx.send(MigrationEvent { done: index + 1, total, outcome: Some(outcome), error: None, finished: index + 1 == total, cancelled: false });
+                }
+                Err(error) => {
+                    let _ = tx.send(MigrationEvent { done: index, total, outcome: None, error: Some(error), finished: true, cancelled: false });
+                    return;
+                }
+            }
+        }
+    });
+    app.migrate_rx = Some(rx);
+    app.migrate_cancel = Some(cancel);
+    app.migrate_running = true;
+    app.migrate_done = 0;
+    app.migrate_total = total;
+    app.migrate_accum = migrate::MigrateOutcome::default();
+    app.migrate_message = None;
+}
+
+fn poll_migration(app: &mut Cleaner) {
+    let Some(rx) = app.migrate_rx.as_ref() else { return };
+    let mut finished = false;
+    loop {
+        let event = match rx.try_recv() {
+            Ok(event) => event,
+            Err(TryRecvError::Empty) => break,
+            Err(TryRecvError::Disconnected) => {
+                app.migrate_message = Some(format!("任务意外中断，已完成 {} / {} 个会话。", app.migrate_done, app.migrate_total));
+                finished = true;
+                break;
+            }
+        };
+        let had_error = event.error.is_some();
+        app.migrate_done = event.done;
+        app.migrate_total = event.total;
+        if let Some(outcome) = event.outcome {
+            app.migrate_accum.migrated += outcome.migrated;
+            app.migrate_accum.synced += outcome.synced;
+            app.migrate_accum.antigravity_merged += outcome.antigravity_merged;
+        }
+        if let Some(error) = event.error {
+            app.migrate_message = Some(format!("执行失败（已完成 {} / {}）：{error}", event.done, event.total));
+        }
+        if event.cancelled {
+            app.migrate_message = Some(format!("已取消，完成 {} / {} 个会话。", event.done, event.total));
+        }
+        if event.finished {
+            if !event.cancelled && !had_error {
+                let migrated = app.migrate_accum.migrated;
+                let synced = app.migrate_accum.synced;
+                let merged = app.migrate_accum.antigravity_merged;
+                app.migrate_message = Some(match (migrated, synced, merged) {
+                    (0, 0, 0) => "已完成，目标会话无变化。".to_owned(),
+                    (m, 0, 0) => format!("完成：新迁移 {m} 个会话。"),
+                    (0, s, 0) => format!("完成：已同步 {s} 个会话。"),
+                    (m, s, 0) => format!("完成：新迁移 {m} 个，同步 {s} 个会话。"),
+                    (m, s, a) => format!("完成：新迁移 {m} 个，同步 {s} 个，合并会话库 {a} 个。"),
+                });
+            }
+            finished = true;
+            break;
+        }
+    }
+    if finished {
+        app.migrate_running = false;
+        app.migrate_rx = None;
+        app.migrate_cancel = None;
+        let direction = app.migrate_direction;
+        match migrate::discover(&app.roots, direction) {
+            Ok(plan) => {
+                apply_discovered_plan(app, plan);
+            }
+            Err(error) => {
+                app.migrate_plan = None;
+                app.migrate_selected.clear();
+                if app.migrate_message.is_none() {
+                    app.migrate_message = Some(error);
+                }
+            }
+        }
+    }
+}
+
+/// 把扫描结果装入界面：默认落在「待迁移」，没有新增但有可同步项时落到「待同步」。
+fn apply_discovered_plan(app: &mut Cleaner, plan: migrate::MigratePlan) {
+    app.migrate_selected = plan
+        .candidates
+        .iter()
+        .filter(|candidate| candidate.status != migrate::MigrateStatus::UpToDate)
+        .map(|candidate| candidate.key.clone())
+        .collect();
+    let has_new = plan.candidates.iter().any(|c| c.status == migrate::MigrateStatus::New);
+    let has_sync = plan.candidates.iter().any(|c| c.status == migrate::MigrateStatus::SyncUpdate);
+    app.migrate_list.tab = if has_new {
+        MigrationTab::New
+    } else if has_sync {
+        MigrationTab::SyncUpdate
+    } else {
+        MigrationTab::UpToDate
+    };
+    app.migrate_list.page = 0;
+    app.migrate_confirming = false;
+    app.migrate_plan = Some(plan);
 }
 
 impl Cleaner {
@@ -132,6 +321,19 @@ impl Cleaner {
             clean_failures: Vec::new(),
             cache_dirty: true,
             cache: OverviewCache::default(),
+            migrate_direction: migrate::Direction::T3ToKettu,
+            migrate_plan: None,
+            migrate_message: None,
+            migrate_selected: HashSet::new(),
+            migrate_list: MigrationListView::default(),
+            migrate_preview: None,
+            migrate_confirming: false,
+            migrate_rx: None,
+            migrate_cancel: None,
+            migrate_running: false,
+            migrate_done: 0,
+            migrate_total: 0,
+            migrate_accum: migrate::MigrateOutcome::default(),
         }
     }
 
@@ -182,7 +384,7 @@ impl Cleaner {
 
     /// 在后台线程重新扫描，界面继续绘制加载动画。
     fn start_scan(&mut self) {
-        if self.scanning {
+        if self.scanning || self.migrate_running {
             return;
         }
         let roots = self.roots.clone();
@@ -236,7 +438,7 @@ impl Cleaner {
 
     /// 在后台线程清理，界面继续响应。
     fn start_clean(&mut self) {
-        if self.cleaning() {
+        if self.cleaning() || self.migrate_running {
             return;
         }
         let items = self.pending();
@@ -514,13 +716,14 @@ fn describe(items: &[Item]) -> String {
 fn app_icon() -> &'static Bitmap {
     static ICON: std::sync::OnceLock<Bitmap> = std::sync::OnceLock::new();
     ICON.get_or_init(|| {
-        Bitmap::from_png(include_bytes!("../assets/t3-cleaner.png"))
+        Bitmap::from_png(include_bytes!("../assets/agent-sweep.png"))
             .expect("the embedded application icon must be a valid PNG")
     })
 }
 
 /// 绘制界面。
 fn draw(app: &mut Cleaner, ui: &mut Ui<'_>) {
+    poll_migration(app);
     app.frames += 1;
     app.poll_scan();
     // 清理在后台进行。完成后提示结果，并重新扫描确认还剩什么。
@@ -551,7 +754,7 @@ fn draw(app: &mut Cleaner, ui: &mut Ui<'_>) {
         let (mut minimize, mut maximize, mut quit) = (false, false, false);
         ui.row().w_fill().h(48).pl(20).pr(10).gap(10).items_center().bg(theme.surface).drag_window().children(|ui| {
             ui.image(app_icon()).size(24, 24);
-            ui.text("T3 会话清理").text_size(15).font_semibold();
+            ui.text("Agent Sweep").text_size(15).font_semibold();
             ui.spacer();
             if window::supports_controls() {
                 if ui.button("最小化").icon(IconName::Minus).ghost().icon_only().small().tooltip("最小化").clicked() {
@@ -562,7 +765,7 @@ fn draw(app: &mut Cleaner, ui: &mut Ui<'_>) {
                     maximize = true;
                 }
             }
-            if ui.button("关闭").icon(IconName::Close).ghost().icon_only().small().tooltip("关闭").clicked() {
+            if ui.button("关闭").icon(IconName::Close).ghost().icon_only().small().tooltip("关闭").disabled(app.migrate_running).clicked() {
                 quit = true;
             }
         });
@@ -584,6 +787,7 @@ fn draw(app: &mut Cleaner, ui: &mut Ui<'_>) {
             ui.column().fill().children(|ui| {
                 match app.page {
                     Page::Overview => overview(ui, app, &theme, accent, &mut rescan),
+                    Page::Migration => draw_migration_page(ui, app, &theme),
                     Page::Settings => draw_settings(ui, app, &theme, accent, &mut rescan),
                 }
                 draw_status_bar(ui, app, &theme);
@@ -596,7 +800,7 @@ fn draw(app: &mut Cleaner, ui: &mut Ui<'_>) {
     window::keep_maximized_on_work_area();
     // 界面空闲时不会重绘。窗口刚打开的短时间内，窗口库可能在第一帧之后才把系统标题栏加回来，
     // 所以开头多绘制几帧，让上面两处检查有机会再执行。
-    if app.frames < 30 || app.scanning || app.cleaning() {
+    if app.frames < 30 || app.scanning || app.cleaning() || app.migrate_running {
         ui.request_repaint();
     }
     if rescan {
@@ -609,18 +813,19 @@ fn draw_sidebar(ui: &mut Ui<'_>, app: &mut Cleaner, theme: &Theme, accent: Color
     ui.column().w(220).h_fill().bg(theme.surface).p(16).gap(2).children(|ui| {
         ui.sidebar_label("智能体");
         let total = app.pending_all();
+        let on_overview = app.page == Page::Overview;
         if agent_row(
             ui,
             theme,
             accent,
-            AgentRow { agent: None, name: "全部", count: total, scanning: app.scanning, selected: app.agent_filter.is_none() },
+            AgentRow { agent: None, name: "全部", count: total, scanning: app.scanning, selected: on_overview && app.agent_filter.is_none() },
         ) {
             app.agent_filter = None;
-            // 在设置页点智能体，回到清理列表。
+            // 点击智能体筛选时返回清理列表。
             app.page = Page::Overview;
         }
-        for agent in [Agent::Claude, Agent::Codex, Agent::Pi, Agent::Antigravity] {
-            let selected = app.agent_filter == Some(agent);
+        for agent in [Agent::Claude, Agent::Codex, Agent::Pi, Agent::Antigravity, Agent::OpenCode] {
+            let selected = on_overview && app.agent_filter == Some(agent);
             let count = app.pending_for(agent);
             if agent_row(
                 ui,
@@ -633,11 +838,12 @@ fn draw_sidebar(ui: &mut Ui<'_>, app: &mut Cleaner, theme: &Theme, accent: Color
             }
         }
 
-        // 设置放在底部，和上面的清理内容分开。
+        // 页面导航位于智能体筛选下方。
         ui.spacer();
         ui.column().w_fill().py(10).children(|ui| {
             ui.separator();
         });
+        ui.sidebar_item(&mut app.page, Page::Migration, "迁移与同步").icon(IconName::ArrowLeftRight);
         ui.sidebar_item(&mut app.page, Page::Settings, "设置").icon(IconName::Settings);
     });
 }
@@ -701,7 +907,7 @@ fn overview(
     let scanning = app.scanning;
     let cleaning = app.cleaning();
     // 扫描或清理进行中时，不响应会改动数据的操作。
-    let busy = scanning || cleaning;
+    let busy = scanning || cleaning || app.migrate_running;
     let pending_text = if ready { format!("{pending}") } else { "—".to_string() };
     let size_text = if ready { fmt_size(size) } else { "—".to_string() };
     let sessions_text = if ready { sessions_len.to_string() } else { "—".to_string() };
@@ -1142,7 +1348,7 @@ fn draw_settings(ui: &mut Ui<'_>, app: &mut Cleaner, theme: &Theme, accent: Colo
                 ui.column().w_fill().p(16).gap(12).children(|ui| {
                     ui.text("行为").font_semibold();
                     let mut on = app.include_orphans;
-                    if ui.switch(&mut on, "包含孤儿子会话").disabled(app.scanning || app.cleaning()).changed() {
+                    if ui.switch(&mut on, "包含孤儿子会话").disabled(app.scanning || app.cleaning() || app.migrate_running).changed() {
                         app.include_orphans = on;
                         *rescan = true;
                     }
@@ -1150,19 +1356,449 @@ fn draw_settings(ui: &mut Ui<'_>, app: &mut Cleaner, theme: &Theme, accent: Colo
                     ui.separator();
                     ui.row().items_center().gap(8).children(|ui| {
                         ui.icon(IconName::ShieldCheck).size(15).text_color(accent);
-                        ui.text("T3 数据库不会被改动").text_sm();
+                        ui.text("工作台数据库不会被改动").text_sm();
                     });
                 });
             });
 
             ui.column().w_fill().bg(theme.surface).rounded(12).border(1, theme.border).children(|ui| {
                 ui.row().w_fill().p(16).items_center().children(|ui| {
-                    ui.text("T3 会话清理").font_semibold();
-                    ui.spacer();
-                    ui.text(concat!("版本 ", env!("CARGO_PKG_VERSION"))).text_sm().muted();
+                    ui.text("Agent Sweep").font_semibold();
                 });
             });
         });
+    });
+}
+
+fn draw_migration_page(ui: &mut Ui<'_>, app: &mut Cleaner, theme: &Theme) {
+    let busy = app.migrate_running || app.cleaning() || app.scanning;
+    let direction = app.migrate_direction;
+    let (from, to) = (direction.source().name(), direction.target().name());
+    let mut preview_request = None;
+
+    ui.column().w_fill().h_fill().p(20).gap(12).children(|ui| {
+        // 顶栏：标题 + 方向切换 + 扫描刷新
+        ui.row().w_fill().items_center().gap(8).children(|ui| {
+            ui.text("迁移与同步").text_size(22).font_semibold();
+            ui.text("").w(4);
+            for target_direction in [migrate::Direction::T3ToKettu, migrate::Direction::KettuToT3] {
+                if ui.button(target_direction.label())
+                    .when(app.migrate_direction == target_direction, |b| b.primary())
+                    .small()
+                    .disabled(busy)
+                    .clicked()
+                {
+                    app.migrate_direction = target_direction;
+                }
+            }
+            if app.migrate_direction != direction {
+                app.migrate_plan = None;
+                app.migrate_selected.clear();
+                app.migrate_message = None;
+                app.migrate_confirming = false;
+                app.migrate_list = MigrationListView::default();
+            }
+            ui.spacer();
+            if app.migrate_plan.is_some()
+                && ui.button("刷新").icon(IconName::Refresh).outline().small().disabled(busy).clicked()
+            {
+                match migrate::discover(&app.roots, app.migrate_direction) {
+                    Ok(plan) => {
+                        app.migrate_message = None;
+                        apply_discovered_plan(app, plan);
+                    }
+                    Err(error) => {
+                        app.migrate_plan = None;
+                        app.migrate_selected.clear();
+                        app.migrate_confirming = false;
+                        app.migrate_message = Some(error);
+                    }
+                }
+            }
+        });
+
+        // 运行锁或结果提示（只在需要时出现）
+        if let Some(plan) = &app.migrate_plan
+            && let Some(running) = &plan.target_running
+        {
+            ui.alert(running.as_str()).warning().title(format!("{to} 正在运行"));
+        }
+        if app.migrate_confirming {
+            ui.alert(format!("即将向 {to} 写入数据，请确认 {to} 已完全退出。"))
+                .primary()
+                .title("确认执行？");
+        } else if !app.migrate_running
+            && let Some(message) = &app.migrate_message
+        {
+            if message.starts_with("执行失败") || message.starts_with("任务意外") || message.starts_with("找不到") {
+                ui.alert(message.as_str()).danger();
+            } else if message.starts_with("完成") || message.starts_with("已取消") {
+                ui.alert(message.as_str()).success();
+            } else {
+                ui.alert(message.as_str());
+            }
+        }
+
+        // 主体：扫描前空态，或状态页签 + 会话列表
+        if let Some(plan) = app.migrate_plan.as_ref() {
+            preview_request = draw_migration_candidates(
+                ui,
+                &plan.candidates,
+                &plan.notes,
+                theme,
+                &mut app.migrate_list,
+                &mut app.migrate_selected,
+                busy || app.migrate_confirming,
+            );
+        } else {
+            ui.column().w_fill().h_fill().bg(theme.surface).rounded(12).border(1, theme.border)
+                .justify_center().items_center().gap(10).children(|ui| {
+                    ui.icon(IconName::ArrowLeftRight).size(28).text_color(theme.muted_foreground);
+                    ui.text(format!("{from} → {to}")).font_semibold();
+                    ui.text("新会话直接迁移，已有会话只同步新变化，两边一致的不会重复写入。").text_sm().muted();
+                    if ui.button("开始扫描").icon(IconName::Refresh).primary().disabled(busy).clicked() {
+                        match migrate::discover(&app.roots, app.migrate_direction) {
+                            Ok(plan) => {
+                                app.migrate_message = None;
+                                apply_discovered_plan(app, plan);
+                            }
+                            Err(error) => app.migrate_message = Some(error),
+                        }
+                    }
+                });
+        }
+
+        // 底部固定操作栏：进度 / 确认 / 常规执行（未扫描或只读「已同步」页时隐藏）
+        // 列表自身的 h_fill() 已占满剩余高度，这里不能再放 spacer() 平分高度。
+        let show_action_bar = app.migrate_running
+            || app.migrate_confirming
+            || (app.migrate_plan.is_some() && app.migrate_list.tab != MigrationTab::UpToDate);
+        if show_action_bar {
+            ui.separator();
+        }
+        if app.migrate_running {
+            let cancelling = app.migrate_cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed));
+            let ratio = if app.migrate_total == 0 { 0.0 } else { app.migrate_done as f64 / app.migrate_total as f64 };
+            ui.row().w_fill().items_center().gap(12).children(|ui| {
+                ui.text(if cancelling { "正在取消，当前会话结束后停止…" } else { "正在执行…" }).text_sm().font_medium();
+                ui.progress(ratio).w(220);
+                ui.text(format!("{} / {}", app.migrate_done, app.migrate_total)).text_sm().muted();
+                ui.spacer();
+                if let Some(cancel) = &app.migrate_cancel
+                    && ui.button("取消").outline().small().disabled(cancelling).clicked()
+                {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            });
+        } else if app.migrate_confirming {
+            let (new_count, sync_count) = selected_kind_counts(app);
+            let summary = action_summary(new_count, sync_count);
+            ui.row().w_fill().items_center().gap(8).children(|ui| {
+                ui.text(format!("确认{summary}？")).text_sm().w_fill();
+                if ui.button("确认执行").icon(IconName::Check).primary().small()
+                    .disabled(busy || new_count + sync_count == 0)
+                    .clicked()
+                {
+                    let selected = app.migrate_selected.clone();
+                    let direction = app.migrate_direction;
+                    if let Some(plan) = app.migrate_plan.as_ref() {
+                        let candidates = plan.candidates.iter()
+                            .filter(|c| c.status != migrate::MigrateStatus::UpToDate && selected.contains(&c.key))
+                            .cloned()
+                            .collect::<Vec<_>>();
+                        start_migration(app, direction, candidates);
+                    }
+                    app.migrate_confirming = false;
+                }
+                if ui.button("取消").ghost().small().clicked() {
+                    app.migrate_confirming = false;
+                }
+            });
+        } else if app.migrate_plan.is_some() && app.migrate_list.tab != MigrationTab::UpToDate {
+            let (new_count, sync_count) = selected_kind_counts(app);
+            let summary = action_summary(new_count, sync_count);
+            ui.row().w_fill().items_center().gap(10).children(|ui| {
+                let note = if new_count + sync_count == 0 {
+                    "勾选需要处理的会话".to_owned()
+                } else {
+                    format!("已选：{summary} · 需关闭 {to}")
+                };
+                ui.text(note).text_sm().muted().w_fill();
+                if ui.button("清空勾选").ghost().small().disabled(busy || app.migrate_selected.is_empty()).clicked() {
+                    app.migrate_selected.clear();
+                }
+                if ui.button(if summary.is_empty() { "执行".to_owned() } else { summary })
+                    .icon(IconName::ArrowRight)
+                    .primary()
+                    .small()
+                    .disabled(busy || new_count + sync_count == 0)
+                    .clicked()
+                {
+                    app.migrate_confirming = true;
+                }
+            });
+        }
+    });
+
+    if let Some(key) = preview_request
+        && let Some(candidate) = app.migrate_plan.as_ref()
+            .and_then(|plan| plan.candidates.iter().find(|c| c.key == key))
+    {
+        let (sender, receiver) = mpsc::channel();
+        let roots = app.roots.clone();
+        let source = candidate.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(migrate::preview_turns(&roots, &source));
+        });
+        app.migrate_preview = Some(MigrationPreview {
+            candidate: candidate.clone(),
+            turns: PreviewTurns::Loading(receiver),
+        });
+        ui.open_dialog("migration-preview");
+    }
+    draw_migration_preview(ui, &mut app.migrate_preview);
+}
+
+fn selected_kind_counts(app: &Cleaner) -> (usize, usize) {
+    let mut new_count = 0;
+    let mut sync_count = 0;
+    if let Some(plan) = &app.migrate_plan {
+        for candidate in &plan.candidates {
+            if app.migrate_selected.contains(&candidate.key) {
+                match candidate.status {
+                    migrate::MigrateStatus::New => new_count += 1,
+                    migrate::MigrateStatus::SyncUpdate => sync_count += 1,
+                    migrate::MigrateStatus::UpToDate => {}
+                }
+            }
+        }
+    }
+    (new_count, sync_count)
+}
+
+fn action_summary(new_count: usize, sync_count: usize) -> String {
+    match (new_count, sync_count) {
+        (0, 0) => String::new(),
+        (n, 0) => format!("新迁移 {n} 个"),
+        (0, s) => format!("同步 {s} 个"),
+        (n, s) => format!("迁移 {n} 个 + 同步 {s} 个"),
+    }
+}
+
+fn draw_migration_candidates(
+    ui: &mut Ui<'_>,
+    candidates: &[migrate::Candidate],
+    notes: &[String],
+    theme: &Theme,
+    view: &mut MigrationListView,
+    selected: &mut HashSet<String>,
+    selection_disabled: bool,
+) -> Option<String> {
+    use migrate::MigrateStatus::{New, SyncUpdate, UpToDate};
+
+    let count_of = |status| candidates.iter().filter(|c| c.status == status).count();
+    let new_total = count_of(New);
+    let sync_total = count_of(SyncUpdate);
+    let done_total = count_of(UpToDate);
+    let mut tab = view.tab;
+    let tabs = [
+        (MigrationTab::New, format!("待迁移 ({new_total})")),
+        (MigrationTab::SyncUpdate, format!("待同步 ({sync_total})")),
+        (MigrationTab::UpToDate, format!("已同步 ({done_total})")),
+    ];
+    if ui.tabs(&mut tab, &tabs).line().changed() {
+        view.tab = tab;
+        view.page = 0;
+    }
+    let status = view.tab.status();
+    let tab_candidates = candidates.iter().filter(|c| c.status == status).collect::<Vec<_>>();
+
+    // 工具行：全选当前分类 + 简单翻页
+    let page_count = tab_candidates.len().div_ceil(MIGRATION_PAGE_SIZE);
+    view.page = view.page.min(page_count.saturating_sub(1));
+    let visible_selected = tab_candidates.iter().filter(|c| selected.contains(&c.key)).count();
+    let all_selected = visible_selected == tab_candidates.len() && !tab_candidates.is_empty();
+    ui.row().w_fill().items_center().gap(8).children(|ui| {
+        if view.tab != MigrationTab::UpToDate {
+            let label = if all_selected { "取消全选" } else { "全选本类" };
+            if ui.button(label).link().small()
+                .disabled(selection_disabled || tab_candidates.is_empty())
+                .clicked()
+            {
+                for candidate in &tab_candidates {
+                    if all_selected {
+                        selected.remove(&candidate.key);
+                    } else {
+                        selected.insert(candidate.key.clone());
+                    }
+                }
+            }
+            ui.text(format!("已选 {visible_selected} / {}", tab_candidates.len())).text_sm().muted();
+        } else {
+            ui.text("两边内容一致，不会重复写入").text_sm().muted();
+        }
+        ui.spacer();
+        if page_count > 1 {
+            if ui.button("").icon(IconName::ChevronLeft).ghost().small()
+                .aria_label("上一页").disabled(view.page == 0).clicked()
+            {
+                view.page -= 1;
+            }
+            ui.text(format!("{} / {page_count}", view.page + 1)).text_sm().muted();
+            if ui.button("").icon(IconName::ChevronRight).ghost().small()
+                .aria_label("下一页").disabled(view.page + 1 >= page_count).clicked()
+            {
+                view.page += 1;
+            }
+        }
+    });
+
+    ui.separator();
+    let mut picked_key: Option<String> = None;
+    ui.scroll().w_fill().h_fill().children(|ui| {
+        ui.column().w_fill().gap(4).pr(6).children(|ui| {
+            if tab_candidates.is_empty() {
+                let empty_text = match view.tab {
+                    MigrationTab::New => "没有需要新迁移的会话。",
+                    MigrationTab::SyncUpdate => "没有需要同步更新的会话。",
+                    MigrationTab::UpToDate => "还没有两边一致的会话。",
+                };
+                ui.column().w_fill().py(32).items_center().children(|ui| {
+                    ui.text(empty_text).text_sm().muted();
+                });
+            }
+            for candidate in tab_candidates.into_iter().skip(view.page * MIGRATION_PAGE_SIZE).take(MIGRATION_PAGE_SIZE) {
+                let mut checked = selected.contains(&candidate.key);
+                ui.key(&candidate.key, |ui| {
+                    ui.row().w_fill().px(8).py(4).gap(10).items_center()
+                        .rounded(8).when(checked && candidate.status != UpToDate, |row| row.bg(theme.muted))
+                        .children(|ui| {
+                            if candidate.status != UpToDate
+                                && ui.checkbox(&mut checked, "").aria_label(candidate.title.as_str())
+                                    .disabled(selection_disabled).changed()
+                            {
+                                if checked {
+                                    selected.insert(candidate.key.clone());
+                                } else {
+                                    selected.remove(&candidate.key);
+                                }
+                            }
+                            ui.column().w_fill().gap(3).children(|ui| {
+                                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                    ui.text(candidate.agent.name()).text_sm().muted().w(82);
+                                    ui.text(candidate.title.as_str()).text_sm().font_medium().truncate().w_fill()
+                                        .tooltip(candidate.title.as_str());
+                                });
+                                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                                    ui.text("").w(82);
+                                    match candidate.status {
+                                        New => {
+                                            if let Some(note) = &candidate.note {
+                                                ui.text(note.as_str()).text_sm().muted().truncate().w_fill().tooltip(note.as_str());
+                                            } else {
+                                                ui.text(candidate.project_title.as_str()).text_sm().muted().truncate().w_fill()
+                                                    .tooltip(candidate.project_path.as_str());
+                                            }
+                                        }
+                                        SyncUpdate => {
+                                            ui.text("↻").text_sm().text_color(theme.warning);
+                                            let reason = candidate.note.as_deref().unwrap_or("有新变化");
+                                            ui.text(format!("{} · {reason}", candidate.project_title))
+                                                .text_sm().text_color(theme.warning).truncate().w_fill()
+                                                .tooltip(candidate.note.as_deref().unwrap_or(""));
+                                        }
+                                        UpToDate => {
+                                            ui.text("✓").text_sm().text_color(theme.success);
+                                            ui.text(candidate.project_title.as_str()).text_sm().muted().truncate().w_fill();
+                                        }
+                                    }
+                                });
+                            });
+                            if ui.button("预览").ghost().small()
+                                .aria_label(format!("预览会话：{}", candidate.title)).clicked()
+                            {
+                                picked_key = Some(candidate.key.clone());
+                            }
+                        });
+                });
+            }
+            if !notes.is_empty() && view.page == 0 {
+                for note in notes.iter().take(3) {
+                    ui.text(note.as_str()).text_sm().muted().w_fill();
+                }
+            }
+        });
+    });
+
+    picked_key
+}
+
+fn draw_migration_preview(ui: &mut Ui<'_>, preview: &mut Option<MigrationPreview>) {
+    const DIALOG: &str = "migration-preview";
+    if !ui.is_dialog_open(DIALOG) {
+        *preview = None;
+        return;
+    }
+    let Some(preview) = preview else { return };
+    if let PreviewTurns::Loading(receiver) = &preview.turns {
+        match receiver.try_recv() {
+            Ok(result) => preview.turns = PreviewTurns::Ready(result),
+            Err(TryRecvError::Empty) => ui.request_repaint(),
+            Err(TryRecvError::Disconnected) => {
+                preview.turns = PreviewTurns::Ready(Err("对话读取任务已中断。".to_owned()));
+            }
+        }
+    }
+    let candidate = &preview.candidate;
+    ui.dialog(DIALOG).title("会话详情").children(|ui| {
+        ui.scroll().w_fill().max_h(390).children(|ui| {
+            ui.column().w_fill().pr(12).gap(10).children(|ui| {
+                ui.text(candidate.title.as_str()).font_semibold().selectable().w_fill();
+                ui.text(format!("{} · {} · {}", candidate.direction.label(), candidate.agent.name(), candidate.status.label()))
+                    .text_sm().muted();
+                let updated = chrono::DateTime::from_timestamp_millis(candidate.updated_at_ms)
+                    .filter(|_| candidate.updated_at_ms > 0)
+                    .map(|time| time.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string());
+                for (label, value) in [
+                    ("项目", Some(candidate.project_title.as_str())),
+                    ("项目路径", Some(candidate.project_path.as_str())),
+                    ("工作树", candidate.worktree_path.as_deref()),
+                    ("分支", candidate.branch.as_deref()),
+                    ("模型", candidate.model.as_deref()),
+                    ("更新时间", updated.as_deref()),
+                    ("源会话 ID", Some(candidate.source_id.as_str())),
+                ] {
+                    if let Some(value) = value.filter(|value| !value.is_empty()) {
+                        ui.row().w_fill().gap(8).children(|ui| {
+                            ui.text(label).text_sm().muted().w(76);
+                            ui.text(value).text_sm().selectable().w_fill();
+                        });
+                    }
+                }
+                ui.separator();
+                ui.text("对话预览").font_semibold();
+                match &preview.turns {
+                    PreviewTurns::Loading(_) => { ui.text("正在读取对话…").text_sm().muted(); }
+                    PreviewTurns::Ready(Err(error)) => { ui.text(error).text_sm().w_fill(); }
+                    PreviewTurns::Ready(Ok(turns)) if turns.is_empty() => {
+                        ui.text("当前没有可预览的文本消息。").text_sm().muted();
+                    }
+                    PreviewTurns::Ready(Ok(turns)) => {
+                        ui.text("最多显示 20 条文本消息，长消息会截短。").text_sm().muted();
+                        for turn in turns {
+                            let role = if turn.role == "user" { "用户" } else { "智能体" };
+                            ui.column().w_fill().gap(4).children(|ui| {
+                                ui.text(role).text_sm().font_medium();
+                                ui.text(turn.text.as_str()).text_sm().selectable().w_fill();
+                            });
+                        }
+                    }
+                }
+            });
+        });
+        if ui.button("关闭详情").outline().clicked() {
+            ui.close_dialog(DIALOG);
+        }
     });
 }
 
@@ -1171,12 +1807,20 @@ fn draw_status_bar(ui: &mut Ui<'_>, app: &Cleaner, theme: &Theme) {
     ui.separator();
     ui.row().w_fill().h(36).px(20).gap(8).items_center().bg(theme.muted).children(|ui| {
         ui.icon(IconName::ShieldCheck).size(14).text_color(theme.muted_foreground);
-        ui.text("T3 数据库不会被改动").text_sm().muted();
+        if app.page == Page::Migration {
+            ui.text("迁移只写入目标工作台，请提前关闭目标软件").text_sm().muted();
+        } else {
+            ui.text("清理时只读访问工作台数据库").text_sm().muted();
+        }
         ui.spacer();
-        let scanned = if app.cleaning() {
+        let scanned = if app.migrate_running {
+            format!("迁移进度 {} / {}", app.migrate_done, app.migrate_total)
+        } else if app.cleaning() {
             "正在清理…".to_string()
         } else if app.scanning {
             "正在扫描…".to_string()
+        } else if app.page == Page::Migration {
+            "离线迁移与增量同步".to_string()
         } else if app.scanned.is_empty() {
             "尚未扫描".to_string()
         } else {
@@ -1215,7 +1859,7 @@ fn render(roots: &scan::Roots, include_orphans: bool, dir: &Path) -> Result<(), 
         (Theme::light().with_accent(accent).with_base_color(BaseColor::Slate), "light"),
         (Theme::dark().with_accent(accent).with_base_color(BaseColor::Slate), "dark"),
     ] {
-        for (page, suffix) in [(Page::Overview, ""), (Page::Settings, "-settings")] {
+        for (page, suffix) in [(Page::Overview, ""), (Page::Migration, "-migration"), (Page::Settings, "-settings")] {
             let mut app = Cleaner::new(roots.clone(), include_orphans);
             app.page = page;
             let mut target = Offscreen::new(1120.0, 760.0, 1.0).map_err(|e| e.to_string())?;
@@ -1239,14 +1883,16 @@ struct Args {
     yes: bool,
     no_orphans: bool,
     snapshot: Option<PathBuf>,
+    migrate: Option<migrate::Direction>,
 }
 
 fn usage() -> String {
-    "用法：t3-cleaner [选项]\n\
+    "用法：agent-sweep [选项]\n\
      --list                只列出待清理的记录，不做改动\n\
      --clean               永久删除（需要同时加 --yes）\n\
      --no-orphans          不包含父会话已删除、自身未删除的子会话\n\
      --snapshot <目录>     不开窗口，把界面渲染成图片\n\
+     --migrate <方向>      离线迁移会话，方向为 t3-to-kettu 或 kettu-to-t3，需同时加 --yes\n\
      --t3-db <文件>        指定 T3 数据库\n\
      --claude-dir、--codex-dir、--pi-dir、--antigravity-dir <目录>   指定各智能体的数据目录\n\
      --antigravity-user-dir <目录>   指定未托管时 Antigravity CLI 的数据目录（默认 ~/.gemini）"
@@ -1255,7 +1901,7 @@ fn usage() -> String {
 
 /// 解析命令行参数。
 fn parse(args: &[String]) -> Result<(Args, scan::Roots), String> {
-    let mut options = Args { list: false, clean: false, yes: false, no_orphans: false, snapshot: None };
+    let mut options = Args { list: false, clean: false, yes: false, no_orphans: false, snapshot: None, migrate: None };
     let mut roots = scan::Roots::standard()?;
     let mut i = 0;
     while let Some(flag) = args.get(i) {
@@ -1267,6 +1913,7 @@ fn parse(args: &[String]) -> Result<(Args, scan::Roots), String> {
             "--yes" => options.yes = true,
             "--no-orphans" => options.no_orphans = true,
             "--snapshot" => path = Some("--snapshot"),
+            "--migrate" => path = Some("--migrate"),
             "--t3-db" => path = Some("--t3-db"),
             "--claude-dir" => path = Some("--claude-dir"),
             "--codex-dir" => path = Some("--codex-dir"),
@@ -1281,6 +1928,13 @@ fn parse(args: &[String]) -> Result<(Args, scan::Roots), String> {
             let value = PathBuf::from(value);
             match name {
                 "--snapshot" => options.snapshot = Some(value),
+                "--migrate" => {
+                    options.migrate = match value.to_string_lossy().as_ref() {
+                        "t3-to-kettu" | "t3→kettu" => Some(migrate::Direction::T3ToKettu),
+                        "kettu-to-t3" | "kettu→t3" => Some(migrate::Direction::KettuToT3),
+                        other => return Err(format!("无法识别迁移方向：{other}，可用 t3-to-kettu 或 kettu-to-t3")),
+                    }
+                }
                 "--t3-db" => roots.t3_db = value,
                 "--claude-dir" => roots.claude = value,
                 "--codex-dir" => roots.codex = value,
@@ -1315,6 +1969,31 @@ fn main() -> Result<(), cpui::Error> {
         }
     };
     let include_orphans = !options.no_orphans;
+
+    if let Some(direction) = options.migrate {
+        if !options.yes {
+            eprintln!("--migrate 会写入目标工作台并创建备份，需要同时加 --yes。");
+            std::process::exit(2);
+        }
+        let plan = match migrate::discover(&roots, direction) {
+            Ok(plan) => plan,
+            Err(error) => { eprintln!("迁移发现失败：{error}"); std::process::exit(1); }
+        };
+        if plan.candidates.is_empty() {
+            println!("没有需要迁移或同步的会话。");
+            return Ok(());
+        }
+        let count = plan.candidates.len();
+        match migrate::execute(&roots, direction, &plan.candidates) {
+            Ok(outcome) => {
+                println!("{}：候选 {count} 项，迁移 {} 项，同步 {} 项，Antigravity 合并 {} 项。",
+                    direction.label(), outcome.migrated, outcome.synced, outcome.antigravity_merged);
+                for note in outcome.notes { println!("提示：{note}"); }
+            }
+            Err(error) => { eprintln!("迁移失败：{error}"); std::process::exit(1); }
+        }
+        return Ok(());
+    }
 
     if options.list {
         match scan::build(&roots, include_orphans) {
@@ -1370,7 +2049,7 @@ fn main() -> Result<(), cpui::Error> {
     let keymap = Keymap::new().bind("f5", Command::Rescan);
     let accent = Color::hex(0x0e9f6e);
     cpui::run(
-        Options::new("T3 Code 会话清理")
+        Options::new("Agent Sweep")
             .icon(app_icon().clone())
             .size(1120, 760)
             .min_size(900, 600)
@@ -1395,6 +2074,255 @@ mod tests {
     use super::*;
 
     #[test]
+    fn migration_list_keeps_selection_across_tabs_and_pages() {
+        use cpui::accesskit::{Action, ActionRequest, TreeId};
+        use migrate::MigrateStatus::{New, SyncUpdate, UpToDate};
+
+        let candidate = |key: &str, title: &str, agent, status| migrate::Candidate {
+            key: key.to_owned(),
+            direction: migrate::Direction::T3ToKettu,
+            agent,
+            source_id: format!("source-{key}"),
+            source_native_id: format!("native-{key}"),
+            target_native_id: format!("native-{key}"),
+            pi_uuid: None,
+            title: title.to_owned(),
+            has_custom_title: false,
+            project_path: "C:/projects/Example".to_owned(),
+            project_title: "Example".to_owned(),
+            project_custom_title: false,
+            worktree_path: None,
+            branch: None,
+            model: None,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            archived_at_ms: None,
+            pinned_at_ms: None,
+            pull_requests: Vec::new(),
+            needs_antigravity_merge: false,
+            antigravity_src_base: None,
+            antigravity_dst_base: None,
+            target_t3_instance_id: None,
+            status,
+            target_existing_id: None,
+            note: None,
+        };
+        struct CandidateList {
+            candidates: Vec<migrate::Candidate>,
+            view: MigrationListView,
+            selected: HashSet<String>,
+        }
+        impl App for CandidateList {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let theme = Theme::light();
+                ui.column().fill().p(16).children(|ui| {
+                    draw_migration_candidates(ui, &self.candidates, &[], &theme, &mut self.view, &mut self.selected, false);
+                });
+            }
+        }
+        let mut app = CandidateList {
+            candidates: vec![
+                candidate("a", "Auth review", Agent::Codex, New),
+                candidate("b", "Auth update", Agent::Codex, SyncUpdate),
+                candidate("c", "Auth docs", Agent::Claude, New),
+                candidate("d", "Billing", Agent::Codex, New),
+                candidate("e", "Auth done", Agent::Codex, UpToDate),
+            ],
+            view: MigrationListView::default(),
+            selected: HashSet::from(["c".to_owned()]),
+        };
+        assert_eq!(app.view.tab, MigrationTab::New);
+        let mut target = Offscreen::new(680.0, 700.0, 1.0).unwrap();
+        let mut ctx = Context::new(Theme::light());
+        for _ in 0..4 {
+            ctx.frame(&mut target, &mut app);
+        }
+        let click = |label, ctx: &mut Context, target: &mut Offscreen, app: &mut CandidateList| {
+            let tree = ctx.accessibility();
+            let (button, _) = tree.nodes.iter()
+                .find(|(_, node)| node.label() == Some(label)).unwrap_or_else(|| panic!("找不到控件：{label}"));
+            assert!(ctx.accessibility_action(ActionRequest {
+                action: Action::Click,
+                target_tree: TreeId::ROOT,
+                target_node: *button,
+                data: None,
+            }));
+            for _ in 0..4 {
+                ctx.frame(target, app);
+            }
+        };
+        let shows = |ctx: &Context, label| {
+            ctx.accessibility().nodes.iter().any(|(_, node)| node.label() == Some(label))
+        };
+
+        assert!(shows(&ctx, "待迁移 (3)"));
+        assert!(shows(&ctx, "待同步 (1)"));
+        assert!(shows(&ctx, "已同步 (1)"));
+        assert!(shows(&ctx, "Auth review"));
+        assert!(!shows(&ctx, "Auth update"));
+        assert!(!shows(&ctx, "Auth done"));
+        // 去掉了搜索、筛选与排序控件。
+        for removed in ["搜索候选会话", "按智能体筛选", "按迁移状态筛选", "候选排序", "重置"] {
+            assert!(!shows(&ctx, removed), "不应再出现 {removed}");
+        }
+
+        // 切换页签保留已勾选状态。
+        click("待同步 (1)", &mut ctx, &mut target, &mut app);
+        assert_eq!(app.view.tab, MigrationTab::SyncUpdate);
+        assert!(shows(&ctx, "Auth update"));
+        assert_eq!(app.selected, HashSet::from(["c".to_owned()]));
+        click("全选本类", &mut ctx, &mut target, &mut app);
+        assert!(app.selected.contains("b"));
+        click("待迁移 (3)", &mut ctx, &mut target, &mut app);
+        assert_eq!(app.selected, HashSet::from(["b".to_owned(), "c".to_owned()]));
+
+        app.candidates.extend((0..8).map(|index| {
+            candidate(&format!("extra-{index}"), &format!("Extra {index}"), Agent::Codex, New)
+        }));
+        ctx.frame(&mut target, &mut app);
+        assert!(shows(&ctx, "Auth review"));
+        assert!(!shows(&ctx, "Extra 7"));
+        click("全选本类", &mut ctx, &mut target, &mut app);
+        assert!(app.selected.contains("extra-7"));
+        assert!(!app.selected.contains("e"));
+        click("下一页", &mut ctx, &mut target, &mut app);
+        assert_eq!(app.view.page, 1);
+        assert!(shows(&ctx, "Extra 7"));
+        assert!(!shows(&ctx, "Auth review"));
+        click("上一页", &mut ctx, &mut target, &mut app);
+        assert_eq!(app.view.page, 0);
+        assert!(app.selected.contains("extra-6"));
+
+        std::fs::create_dir_all("target").unwrap();
+        let dir = tempfile::tempdir_in("target").unwrap();
+        let roots = scan::Roots::for_test(dir.path());
+        let db = rusqlite::Connection::open(&roots.t3_db).unwrap();
+        db.execute_batch(
+            r#"CREATE TABLE orchestration_v2_projection_messages (
+                message_id TEXT, thread_id TEXT, role TEXT, payload_json TEXT, created_at TEXT
+            );
+            INSERT INTO orchestration_v2_projection_messages VALUES
+                ('2', 'source-d', 'assistant', '{"text":"对话回复"}', '2026-01-01T00:00:02Z'),
+                ('1', 'source-d', 'user', '{"text":"对话问题"}', '2026-01-01T00:00:01Z'),
+                ('3', 'source-c', 'user', '{"text":"另一场会话"}', '2026-01-01T00:00:03Z');"#,
+        ).unwrap();
+        drop(db);
+        let mut desktop = Cleaner::empty(roots, true);
+        desktop.page = Page::Migration;
+        desktop.migrate_plan = Some(migrate::MigratePlan {
+            candidates: app.candidates,
+            ..Default::default()
+        });
+        desktop.migrate_list = app.view;
+        desktop.migrate_selected = app.selected;
+        let before = desktop.migrate_selected.clone();
+        let mut ctx = Context::new(Theme::light());
+        for _ in 0..4 {
+            ctx.frame(&mut target, &mut desktop);
+        }
+        let tree = ctx.accessibility();
+        let (preview, _) = tree.nodes.iter().find(|(_, node)| node.label() == Some("预览会话：Billing")).unwrap();
+        assert!(ctx.accessibility_action(ActionRequest {
+            action: Action::Click,
+            target_tree: TreeId::ROOT,
+            target_node: *preview,
+            data: None,
+        }));
+        ctx.frame(&mut target, &mut desktop);
+        let preview = desktop.migrate_preview.as_mut().unwrap();
+        if let PreviewTurns::Loading(receiver) = &preview.turns {
+            preview.turns = PreviewTurns::Ready(receiver.recv_timeout(std::time::Duration::from_secs(2)).unwrap());
+        }
+        let PreviewTurns::Ready(Ok(turns)) = &preview.turns else { panic!("预览读取失败") };
+        assert_eq!(turns.iter().map(|turn| turn.text.as_str()).collect::<Vec<_>>(), ["对话问题", "对话回复"]);
+        for _ in 0..4 {
+            ctx.frame(&mut target, &mut desktop);
+        }
+        assert!(ctx.accessibility().nodes.iter().any(|(_, node)| node.value() == Some("对话回复")));
+        assert!(shows(&ctx, "关闭详情"));
+        assert_eq!(desktop.migrate_selected, before);
+    }
+
+    #[test]
+    fn migration_progress_can_be_cancelled_from_the_desktop() {
+        use cpui::accesskit::{Action, ActionRequest, TreeId};
+
+        std::fs::create_dir_all("target").unwrap();
+        let dir = tempfile::tempdir_in("target").unwrap();
+        let mut app = Cleaner::empty(scan::Roots::for_test(dir.path()), true);
+        app.page = Page::Settings;
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        app.migrate_rx = Some(rx);
+        app.migrate_cancel = Some(cancel.clone());
+        app.migrate_running = true;
+        app.migrate_total = 3;
+        tx.send(MigrationEvent {
+            done: 1,
+            total: 3,
+            outcome: Some(migrate::MigrateOutcome { migrated: 1, ..Default::default() }),
+            error: None,
+            finished: false,
+            cancelled: false,
+        }).unwrap();
+
+        let mut target = Offscreen::new(1120.0, 760.0, 1.0).unwrap();
+        let mut ctx = Context::new(Theme::light());
+        for _ in 0..4 {
+            ctx.frame(&mut target, &mut app);
+        }
+        assert_eq!(app.migrate_done, 1);
+        assert!(!ctx.accessibility().nodes.iter().any(|(_, node)| node.label() == Some("扫描会话")));
+        app.migrate_selected.insert("selected-session".to_owned());
+        for (label, page) in [
+            ("迁移与同步", Page::Migration),
+            ("设置", Page::Settings),
+            ("迁移与同步", Page::Migration),
+        ] {
+            let tree = ctx.accessibility();
+            let (button, _) = tree.nodes.iter()
+                .find(|(_, node)| node.label() == Some(label)).unwrap();
+            assert!(ctx.accessibility_action(ActionRequest {
+                action: Action::Click,
+                target_tree: TreeId::ROOT,
+                target_node: *button,
+                data: None,
+            }));
+            for _ in 0..4 {
+                ctx.frame(&mut target, &mut app);
+            }
+            assert!(app.page == page, "导航未切换到 {label}");
+            assert!(app.migrate_running);
+            assert_eq!(app.migrate_done, 1);
+            assert!(app.migrate_selected.contains("selected-session"));
+        }
+        let tree = ctx.accessibility();
+        let (button, _) = tree.nodes.iter()
+            .find(|(_, node)| node.label() == Some("取消") && node.role() == cpui::accesskit::Role::Button).unwrap();
+        assert!(ctx.accessibility_action(ActionRequest {
+            action: Action::Click,
+            target_tree: TreeId::ROOT,
+            target_node: *button,
+            data: None,
+        }));
+        ctx.frame(&mut target, &mut app);
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(app.migrate_running);
+
+        tx.send(MigrationEvent {
+            done: 1,
+            total: 3,
+            outcome: None,
+            error: None,
+            finished: true,
+            cancelled: true,
+        }).unwrap();
+        ctx.frame(&mut target, &mut app);
+        assert!(!app.migrate_running);
+        assert_eq!(app.migrate_message.as_deref(), Some("已取消，完成 1 / 3 个会话。"));
+    }
+
+    #[test]
     fn sizes_are_formatted() {
         assert_eq!(fmt_size(0), "0 B");
         assert_eq!(fmt_size(2048), "2.0 KB");
@@ -1406,11 +2334,18 @@ mod tests {
         let dir = tempfile::tempdir_in("target").unwrap();
         let roots = scan::Roots {
             t3_db: dir.path().join("t3.sqlite"),
+            kettu_dir: dir.path().join("kettu"),
+            kettu_daemon_dir: None,
             claude: dir.path().join("claude"),
             codex: dir.path().join("codex"),
             pi: dir.path().join("pi"),
             antigravity: dir.path().join("antigravity"),
             antigravity_user: dir.path().join("gemini"),
+            opencode: dir.path().join("opencode"),
+            backup_dir: dir.path().join("backups"),
+            scope: scan::WorkbenchScope::All,
+            t3_explicit: false,
+            kettu_explicit: false,
         };
         let db = rusqlite::Connection::open(&roots.t3_db).unwrap();
         db.execute_batch(
@@ -1482,11 +2417,18 @@ mod tests {
         let dir = tempfile::tempdir_in("target").unwrap();
         let roots = scan::Roots {
             t3_db: dir.path().join("t3.sqlite"),
+            kettu_dir: dir.path().join("kettu"),
+            kettu_daemon_dir: None,
             claude: dir.path().join("claude"),
             codex: dir.path().join("codex"),
             pi: dir.path().join("pi"),
             antigravity: dir.path().join("antigravity"),
             antigravity_user: dir.path().join("gemini"),
+            opencode: dir.path().join("opencode"),
+            backup_dir: dir.path().join("backups"),
+            scope: scan::WorkbenchScope::All,
+            t3_explicit: false,
+            kettu_explicit: false,
         };
         let pi_session = roots.pi.join("sessions").join("session-c.jsonl");
         let db = rusqlite::Connection::open(&roots.t3_db).unwrap();

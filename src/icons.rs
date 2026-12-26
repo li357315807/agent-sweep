@@ -1,8 +1,8 @@
 //! 各智能体的图标。
 //!
-//! cpui 的图标只能由直线和圆弧描边组成，而智能体的标志是带曲线的填充图形，所以这里把
-//! 标志作为 128 × 128 的位图嵌入。cpui 用最近邻缩放位图，直接缩小会丢掉细节，因此
-//! 显示前先按屏幕缩放把位图缩小到实际需要的像素数，并按尺寸缓存。
+//! cpui 的图标只能由直线和圆弧描边组成，而智能体的标志是带曲线或双色调层次的填充图形，
+//! 所以这里把标志作为 128 × 128 的位图嵌入。cpui 用最近邻缩放位图，直接缩小会丢掉细节，
+//! 因此显示前先按屏幕缩放把位图缩小到实际需要的像素数，并按尺寸缓存。
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -20,6 +20,7 @@ fn source(agent: Agent) -> &'static [u8] {
         Agent::Codex => include_bytes!("../assets/agents/codex.png"),
         Agent::Pi => include_bytes!("../assets/agents/pi.png"),
         Agent::Antigravity => include_bytes!("../assets/agents/antigravity.png"),
+        Agent::OpenCode => include_bytes!("../assets/agents/opencode.png"),
     }
 }
 
@@ -85,7 +86,8 @@ fn cache() -> &'static Mutex<Cache> {
 
 /// 智能体的图标，边长为 `size` 像素。
 ///
-/// OpenAI 的标志是单色的，显示成 `ink`（`0xRRGGBB`），以便在浅色和深色主题下都看得清。
+/// Codex 与 OpenCode 的标志是单色（或双透明度单色）的，显示成 `ink`（`0xRRGGBB`），
+/// 以便在浅色和深色主题下都清晰可见。
 pub fn agent(agent: Agent, size: u32, ink: u32) -> Bitmap {
     let size = size.max(1);
     let mut cache = cache().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -97,7 +99,7 @@ pub fn agent(agent: Agent, size: u32, ink: u32) -> Bitmap {
         .entry(agent)
         .or_insert_with(|| decode(source(agent)).expect("嵌入的智能体图标必须是 128 × 128 的 RGBA PNG"))
         .clone();
-    if agent == Agent::Codex {
+    if matches!(agent, Agent::Codex | Agent::OpenCode) {
         for pixel in rgba.as_chunks_mut::<4>().0 {
             pixel[..3].copy_from_slice(&[(ink >> 16) as u8, (ink >> 8) as u8, ink as u8]);
         }
@@ -131,7 +133,7 @@ mod tests {
 
     #[test]
     fn embeds_an_icon_for_every_agent() {
-        for name in [Agent::Claude, Agent::Codex, Agent::Pi, Agent::Antigravity] {
+        for name in Agent::ALL {
             assert_eq!(agent(name, 18, 0x1f2733).size(), (18, 18));
             assert_eq!(agent(name, 35, 0xe8eaed).size(), (35, 35));
         }

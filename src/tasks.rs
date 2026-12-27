@@ -1,4 +1,7 @@
 //! 统一的后台任务管理。消除扫描、清理、迁移三个模块重复的线程管理逻辑。
+//! 通用任务管理器尚未接入现有后台线程，暂不参与当前版本构建。
+
+#![allow(dead_code)]
 
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Instant;

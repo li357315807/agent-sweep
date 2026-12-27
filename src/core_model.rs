@@ -1,10 +1,12 @@
 //! 核心业务逻辑模型，与 UI 状态分离。
 //!
 //! 包含扫描、清理、迁移的结果和参数，但不涉及 UI 展示细节。
+//! 该模型尚未接入现有 `Cleaner` 状态，暂不参与当前版本构建。
 
-use crate::scan::{Plan, Roots};
-use crate::clean;
+#![allow(dead_code)]
+
 use crate::migrate;
+use crate::scan::{Plan, Roots};
 
 /// 核心的业务逻辑数据。
 pub struct CoreModel {

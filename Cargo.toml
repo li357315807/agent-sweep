@@ -1,6 +1,6 @@
 [package]
 name = "agent-sweep"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.89"
 description = "AI 编程工作台本地会话治理工具：支持 T3 Code 与 Kettu 的智能体残留级联清理及跨工作台会话迁移同步"

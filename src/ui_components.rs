@@ -1,6 +1,9 @@
 //! 改进的 UI 组件，包含优化的动画加载效果。
+//! 这些组件尚未接入现有界面，暂不参与当前版本构建。
 
-use crate::animation::{AnimationState, AnimationType, ProgressBar};
+#![allow(dead_code)]
+
+use crate::animation::{AnimationState, ProgressBar};
 use cpui::{Color, Ui};
 
 /// 渲染加载动画条。
@@ -141,6 +144,7 @@ pub fn render_skeleton_loader(ui: &mut Ui<'_>, count: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::animation::AnimationType;
 
     #[test]
     fn progress_bar_renders() {

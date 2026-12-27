@@ -1,10 +1,13 @@
 //! UI 状态管理，分离于核心逻辑。
 //!
 //! 包含所有与用户界面展示相关的状态，与清理、扫描、迁移的业务逻辑无关。
+//! 该状态模型尚未接入现有 `Cleaner`，暂不参与当前版本构建。
+
+#![allow(dead_code)]
 
 use std::collections::HashSet;
 
-use crate::scan::{Agent, Item, Plan};
+use crate::scan::{Agent, Item};
 
 /// 左侧栏的页面。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

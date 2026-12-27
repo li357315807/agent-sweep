@@ -12,7 +12,9 @@
 //! - `agent-sweep --clean --yes`：直接清理
 //! - `agent-sweep --snapshot <目录>`：不开窗口，把界面渲染成图片
 
+mod animation;
 mod clean;
+mod core_model;
 mod icons;
 mod kettu;
 mod migrate;
@@ -20,6 +22,9 @@ mod pb;
 mod png;
 mod scan;
 mod t3;
+mod tasks;
+mod ui_components;
+mod ui_state;
 mod window;
 
 use std::collections::{BTreeMap, HashSet};

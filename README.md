@@ -4,11 +4,11 @@ Agent Sweep 面向 T3 Code 与 Kettu，清理已删除会话在 Claude、Codex�
 
 **T3 Code 的会话数据库优先以只读方式打开（不执行任何写入；仅在 WAL 共享内存索引无法以只读模式读取时回退连接以读取内容）。清理范围限于各智能体的数据目录，删除后无法通过回收站恢复。**
 
-![Agent Sweep 主界面，展示四种智能体的待清理记录（示例数据）](assets/screenshot.png)
+![Agent Sweep 主界面，展示五种智能体的待清理记录（示例数据）](assets/screenshot.png)
 
 ## 下载与使用
 
-Windows x64 提供安装版（`*-setup.exe`）和免安装版（`*.zip`）。运行安装程序，或解压 ZIP 后双击 `agent-sweep.exe`。 [下载 Windows x64 版本](https://github.com/li357315807/t3-cleaner/releases)
+Windows x64 提供安装版（`*-setup.exe`）和免安装版（`*.zip`）。运行安装程序，或解压 ZIP 后双击 `agent-sweep.exe`。 [下载 Windows x64 版本](https://github.com/li357315807/agent-sweep/releases)
 
 1. 打开 Agent Sweep，等初次扫描完成。
 2. 在左侧选择智能体，按智能体或记录类型分组查看，展开分组核对明细。取消勾选可排除整个分组。左侧筛选也会限定清理范围。
@@ -16,7 +16,7 @@ Windows x64 提供安装版（`*-setup.exe`）和免安装版（`*.zip`）。运
 
 ## 清理范围
 
-程序以 `~/.t3/userdata/statev2.sqlite` 为依据查找已删除会话的残留。默认也会纳入父会话已删除、自身仍保留的子会话，可在设置中关闭。仍在运行或仍被未删除会话引用的记录会跳过，并在扫描结果中注明。
+程序以 `~/.t3/userdata/statev2.sqlite` 和 Kettu 的会话状态为依据查找已删除会话的残留。默认也会纳入父会话已删除、自身仍保留的子会话，可在设置中关闭。仍在运行或仍被未删除会话引用的记录会跳过，并在扫描结果中注明。
 
 | 智能体 | 默认数据目录 | 清理内容 |
 | --- | --- | --- |
@@ -24,6 +24,7 @@ Windows x64 提供安装版（`*-setup.exe`）和免安装版（`*.zip`）。运
 | Codex | `~/.codex` | `sessions` 与 `archived_sessions` 中的会话记录 |
 | Pi | `~/.pi/agent` | 会话文件 |
 | Antigravity | `~/.t3/userdata/providers/antigravity`（T3 托管）、`~/.gemini`（CLI，含 `antigravity-acp` 和 `antigravity-cli`） | 会话记录库、会话标注、brain 工件和 jetbox 摘要记录 |
+| OpenCode | `~/.local/share/opencode` | `opencode.db` 中的会话、消息与片段记录，以及早期 `storage/` 存储的会话文件 |
 
 独立的会话文件或目录会整体删除。共享的 JSONL 文件和 SQLite 表按会话 ID 删除对应行。无法解析的内容会保留。
 
@@ -43,6 +44,7 @@ Windows x64 提供安装版（`*-setup.exe`）和免安装版（`*.zip`）。运
 | `--list` | 只列出待清理的记录 |
 | `--clean --yes` | 执行永久清理 |
 | `--no-orphans` | 排除父会话已删除、自身仍保留的子会话 |
+| `--migrate <方向> --yes` | 离线迁移或增量同步会话，方向为 `t3-to-kettu` 或 `kettu-to-t3`，写入前自动创建快照备份 |
 | `--t3-db <文件>` | 指定 T3 Code 的会话数据库 |
 | `--claude-dir <目录>`、`--codex-dir <目录>`、`--pi-dir <目录>` | 指定对应智能体的数据目录 |
 | `--antigravity-dir <目录>` | 指定 T3 托管的 Antigravity 数据目录 |
